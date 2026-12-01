@@ -1,5 +1,5 @@
 # -------- STAGE 1: Build --------
-FROM maven:3.9.9-eclipse-temurin-21 AS builder
+FROM maven:3.10.0-eclipse-temurin-27 AS builder
 
 WORKDIR /build
 
@@ -19,7 +19,7 @@ COPY apps/inv-service/src ./apps/inv-service/src
 RUN mvn clean package -pl apps/inv-service -am -DskipTests
 
 # -------- STAGE 2: Runtime --------
-FROM eclipse-temurin:21-jre-alpine@sha256:ac05c3c42b7c2f1a52c9bd52f01041fa1958231b15ebeae7420429cbc5baf474
+FROM eclipse-temurin:21-jre-alpine@sha256:5d7689f47d670aca766b9503a70bccc2d73b4eb9221ae8f714ae958313c4ce70
 
 ENV TZ=America/Sao_Paulo
 
