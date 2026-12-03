@@ -27,22 +27,22 @@ src/main/java/inv/
 * `POST /vendas/{id}/cancelar` - Cancelamento de venda concluída (`ROLE_ADMIN`), com estorno interno e devolução de estoque. Retorna `ProblemDetail` (RFC 7807) com HTTP 409 quando a venda está em estado incompatível ou HTTP 503 quando a flag está desabilitada.
 * `POST /vendas` - Abertura de venda e reserva atômica de itens em lote ordenado (`produtoId ASC`).
 * `GET /vendas/{id}/status` - Long Polling não-bloqueante (`DeferredResult`) do status da venda para PDVs em checkout.
-* `POST /pagamentos/intencao/{vendaId}` - Registro de intenção de pagamento com UUID de idempotência.
-* `GET /pagamentos/{id}/status` - Consulta do status da intenção ou confirmação de pagamento.
-* `POST /pagamentos/webhook/confirmar/{pagamentoId}` - Webhook de confirmação de pagamento recebido de adquirentes com validação de payload via `ConfirmarPagamentoWebhookRequest` (`@Positive valor_recebido`, `@NotBlank nsu`; respostas RFC 7807 em HTTP 400).
-* `POST /pagamentos/webhook/falhar/{pagamentoId}` - Webhook para sinalização de recusa ou falha de processamento na operadora.
+* `POST /pagamentos/intencao/{vendaId}` - Registro de intenção de pagamento com UUID de idempotência (`ROLE_ADMIN`).
+* `GET /pagamentos/{id}/status` - Consulta do status da intenção ou confirmação de pagamento (`ROLE_ADMIN`).
+* `POST /pagamentos/webhook/confirmar/{pagamentoId}` - Webhook de confirmação de pagamento autenticado por **HMAC-SHA256 + anti-replay** (`X-Webhook-Timestamp` com janela padrão `300s`, `X-Webhook-Signature` em hex minúsculo de 64 chars com ou sem prefixo `sha256=`, corpo ≤ `64 KiB` ou HTTP `413`, segredo `PAGAMENTO_WEBHOOK_HMAC_SECRET`), com validação de payload via `ConfirmarPagamentoWebhookRequest` (`@Positive` e `@Digits(integer = 8, fraction = 2)` em `valor_recebido`; `@NotBlank` e `@Size(max = 100)` em `nsu`; respostas RFC 7807 em HTTP 400).
+* `POST /pagamentos/webhook/falhar/{pagamentoId}` - Webhook autenticado por **HMAC-SHA256 + anti-replay** para sinalização de recusa ou falha de processamento na operadora.
 
-Todos os endpoints `/vendas/**` exigem JWT com `ROLE_ADMIN`. O perfil `ROLE_USER` recebe 403.
+Exigem JWT com `ROLE_ADMIN` (retornando HTTP 403 para `ROLE_USER`): `/vendas/**`, `/pagamentos/intencao/**`, `/pagamentos/{id}/status`, `POST /produtos`, `/movimentacoes`, `/dashboard/stats` e `/admin/outbox/**`. Apenas `GET /produtos*` aceita qualquer JWT válido (`ROLE_ADMIN` ou `ROLE_USER`), e `/pagamentos/webhook/**` exige assinatura HMAC-SHA256 (`ROLE_WEBHOOK`).
 
 ### Catálogo de Produtos & Auditoria de Estoque
 * `POST /produtos` - Cadastro de novos produtos no catálogo (`ROLE_ADMIN`).
 * `GET /produtos` - Listagem paginada do catálogo de produtos com suporte a busca por nome ou termo genérico.
 * `GET /produtos/{id}` - Consulta detalhada de produto por identificador único.
 * `GET /produtos/ean/{ean}` - Busca otimizada de produto por código de barras EAN (8 a 14 dígitos).
-* `GET /movimentacoes` - Trilha histórica de auditoria de movimentações de estoque (entradas, saídas, reservas e estornos).
+* `GET /movimentacoes` - Trilha histórica de auditoria de movimentações de estoque (`ROLE_ADMIN`: entradas, saídas, reservas e estornos).
 
 ### Dashboard & Analytics (BFF Interno)
-* `GET /dashboard/stats` - Visão consolidada de indicadores de faturamento, ticket médio e produtos em baixa para o dashboard gerencial.
+* `GET /dashboard/stats` - Visão consolidada de indicadores de faturamento, ticket médio e produtos em baixa para o dashboard gerencial (`ROLE_ADMIN`).
 
 ---
 
@@ -70,11 +70,20 @@ Todos os endpoints `/vendas/**` exigem JWT com `ROLE_ADMIN`. O perfil `ROLE_USER
 
 ```properties
 server.port=8083
-spring.datasource.url=jdbc:postgresql://${DB_HOST:localhost}:${DB_PORT:5432}/${DB_NAME:petshop_db}
-spring.datasource.username=${DB_USER:postgres}
-spring.datasource.password=${DB_PASS:postgres}
-jwt.public.key=${JWT_PUBLIC_KEY}
+spring.datasource.url=jdbc:postgresql://${DB_HOST}:${DB_PORT}/${DB_NAME}
+spring.datasource.username=${DB_USER}
+spring.datasource.password=${DB_PASS}
+jwt.public.key=${JWT_PUBLIC_KEY:}
 spring.rabbitmq.host=${RABBITMQ_HOST:localhost}
+spring.rabbitmq.username=${RABBITMQ_USER:${RABBITMQ_DEFAULT_USER}}
+spring.rabbitmq.password=${RABBITMQ_PASS:${RABBITMQ_DEFAULT_PASS}}
+pagamento.webhook.hmac-secret=${PAGAMENTO_WEBHOOK_HMAC_SECRET:}
+pagamento.webhook.max-skew-seconds=${PAGAMENTO_WEBHOOK_MAX_SKEW_SECONDS:300}
+features.cancelamento-venda-concluida.enabled=${FEATURES_CANCELAMENTO_VENDA_CONCLUIDA_ENABLED:false}
+springdoc.api-docs.enabled=${SPRINGDOC_ENABLED:false}
+springdoc.swagger-ui.enabled=${SPRINGDOC_ENABLED:false}
+management.endpoint.health.show-details=${MANAGEMENT_HEALTH_SHOW_DETAILS:when-authorized}
+spring.jpa.show-sql=${SPRING_JPA_SHOW_SQL:false}
 ```
 
 
@@ -100,9 +109,9 @@ Com `auth-service` e `inv-service` locais e a flag em `false`, obter tokens pelo
 
 ## Contratos HTTP de catálogo e movimentações
 
-Os GETs de produtos retornam `ProdutoResumoResponse`: `id`, `codigoBarras`, `nome`, `unidadeMedida`, `estoqueDisponivel` e `precoVenda`. A listagem envolve esses itens em `Page`; as consultas por ID e EAN retornam um item. `estoqueMinimo`, `estoqueReservado` e `version` não são expostos. O POST mantém `ProdutoResponse`, incluindo o nome `quantidadeEstoque`.
+`POST /produtos` valida `ProdutoRequest` (`codigoBarras` opcional normalizando string em branco para `null` com padrão `^\d{8,14}$`, `nome` até `255` caracteres sem `<>{}` ou caracteres de controle, `quantidadeEstoque` `@PositiveOrZero` + `@Digits(integer = 7, fraction = 3)` e `precoVenda` `@Positive` + `@Digits(integer = 8, fraction = 2)`). Os GETs de produtos retornam `ProdutoResumoResponse`: `id`, `codigoBarras`, `nome`, `unidadeMedida`, `estoqueDisponivel` e `precoVenda`. A listagem envolve esses itens em `Page`; as consultas por ID e EAN retornam um item. `estoqueMinimo`, `estoqueReservado` e `version` não são expostos. O POST mantém `ProdutoResponse`, incluindo o nome `quantidadeEstoque`. Em `GET /produtos`, `nome` e `busca` têm limite `@Size(max = 100)` e `GET /produtos/ean/{ean}` valida `@Pattern(\d{8,14})`; violações de parâmetros retornam HTTP `400 ProblemDetail` (`"Parâmetro de busca inválido."`) via `@ExceptionHandler(ConstraintViolationException.class)`.
 
-`GET /movimentacoes` retorna `Page<MovimentacaoResponse>` com itens planos: `id`, `produtoId`, `produtoNome`, `codigoBarras`, `vendaId`, `tipo`, `quantidade`, `dataHora` e `observacao`. `dataHora` usa string ISO-8601 sem fuso (ex.: `2026-11-16T10:00:00`). Não há objeto `produto` aninhado. A projeção JPQL e sua `countQuery` explícita dispensam inicialização de entidades durante a serialização, mantendo `spring.jpa.open-in-view=false`.
+`GET /movimentacoes` exige `@PreAuthorize("hasRole('ADMIN')")` e retorna `Page<MovimentacaoResponse>` com itens planos: `id`, `produtoId`, `produtoNome`, `codigoBarras`, `vendaId`, `tipo`, `quantidade`, `dataHora` e `observacao`. `dataHora` usa string ISO-8601 sem fuso (ex.: `2026-11-16T10:00:00`). Não há objeto `produto` aninhado. A projeção JPQL e sua `countQuery` explícita dispensam inicialização de entidades durante a serialização, mantendo `spring.jpa.open-in-view=false`.
 
 | Regra | `/produtos` | `/movimentacoes` |
 | :--- | :--- | :--- |
