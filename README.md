@@ -146,7 +146,7 @@ petshop-microservices/
 * Java 21 (Opcional, caso queira rodar diretamente na IDE).
 
 ### 1. Configurar Variáveis de Ambiente
-O projeto utiliza um arquivo `.env` na raiz para configurar as credenciais e conexões do cluster Docker Compose (instâncias PostgreSQL de cada serviço, RabbitMQ, Redis, chaves JWT/RSA, Mailtrap e credenciais iniciais).
+O projeto utiliza um arquivo `.env` na raiz para configurar as credenciais e conexões do cluster Docker Compose (instâncias PostgreSQL de cada serviço, RabbitMQ, Redis, chaves JWT/RSA — obrigatórias fora dos perfis `dev`/`test` —, segredo HMAC de webhooks `PAGAMENTO_WEBHOOK_HMAC_SECRET`, opções de segurança HTTP `AUTH_COOKIE_SECURE`/`SERVER_FORWARD_HEADERS_STRATEGY`/`AUTH_OAUTH2_CLIENT_REDIRECT_URIS`/`SPRINGDOC_ENABLED`, Mailtrap e credenciais iniciais).
 
 O modelo completo pré-configurado para execução local está disponível em [`.env.example`](.env.example). Para utilizá-lo, crie seu arquivo `.env` executando:
 
@@ -163,9 +163,9 @@ docker-compose up --build
 ```
 
 ### 3. Acessar Swagger / OpenAPI Unificado
-* Documentação das APIs: [http://localhost:8080/swagger-ui/index.html](http://localhost:8080/swagger-ui/index.html)
-* Grafana: [http://localhost:3000](http://localhost:3000) (`admin` / `admin`)
-* Prometheus: [http://localhost:9090](http://localhost:9090) (Scrape ativo em `api-gateway:8080` e `inv-service:8083`)
+* Documentação das APIs: [http://localhost:8080/swagger-ui/index.html](http://localhost:8080/swagger-ui/index.html) (habilitada no ambiente local via `SPRINGDOC_ENABLED=true`; desabilitada por padrão nos serviços)
+* Grafana: [http://localhost:3001](http://localhost:3001) (`admin` / `admin`)
+* Prometheus: [http://localhost:9090](http://localhost:9090) (Scrape ativo em `auth-service:8081`, `mail-service:8082`, `inv-service:8083` e `rabbitmq:15692`; o `api-gateway` expõe apenas `health,info` com `/actuator/**` restrito a `ROLE_ADMIN`)
 * RabbitMQ Management: [http://localhost:15672](http://localhost:15672) (`guest` / `guest`)
 
 ---
