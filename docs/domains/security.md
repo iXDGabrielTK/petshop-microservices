@@ -37,57 +37,45 @@ O **API Gateway** (`apps/api-gateway`) é a única porta de entrada exposta publ
 
 ### A. Rate Limiting com Redis ([`RateLimitConfig.java`](../../apps/api-gateway/src/main/java/gateway/config/RateLimitConfig.java))
 * **Algoritmo:** *Token Bucket* implementado nativamente pelo Spring Cloud Gateway e Redis.
-* **Resolução de Identidade por IP & Proxy Reverso:**
-  O `userKeyResolver` resolve a identidade da requisição na seguinte ordem de precedência:
-  1. Primeiro IP válido e não-em-branco extraído de `X-Forwarded-For` (`split(",")`).
-  2. Cabeçalho `X-Real-IP`.
-  3. IP direto da conexão de rede (`remoteAddress`).
-  4. **Mitigação de DoS para clientes anônimos:** Caso nenhum IP seja determinável, gera uma chave particionada pelo hash hexadecimal de `(User-Agent, Path)` sob o prefixo `anon_<hash>`. Isso mitiga a colisão global no bucket genérico `anonymous` (embora clientes com o mesmo `User-Agent` e mesma rota ainda compartilhem o bucket daquela partição específica).
-  5. Fallback final: `anonymous`.
+* **Resolução de Identidade por IP & Proxy Reverso Confiável (`gateway.rate-limit.trusted-proxy-hops`):**
+  O `userKeyResolver` extrai exclusivamente o endereço IP sem porta efêmera (`getAddress().getHostAddress()` / `getHostString()`), evitando bypass por abertura de novas conexões TCP, seguindo a configuração `gateway.rate-limit.trusted-proxy-hops=${GATEWAY_TRUSTED_PROXY_HOPS:0}` (rejeitando valores negativos no startup):
+  1. **`trusted-proxy-hops = 0` (padrão seguro):** ignora `X-Forwarded-For` e `X-Real-IP` e utiliza exclusivamente `exchange.getRequest().getRemoteAddress()`.
+  2. **`trusted-proxy-hops >= 1`:** delega para `XForwardedRemoteAddressResolver.maxTrustedIndex(trustedProxyHops)` do Spring Cloud Gateway (avaliando a cadeia `X-Forwarded-For` pela direita conforme o número exato de saltos confiáveis e descartando headers múltiplos/ambíguos), com fallback para `remoteAddress` do socket se ausente ou inválido. Nunca lê `X-Real-IP`.
+  3. **Mitigação de DoS para clientes anônimos:** Caso nenhum IP seja determinável, gera uma chave particionada pelo hash hexadecimal de `(User-Agent, Path)` sob o prefixo `anon_<hash>`. Isso mitiga a colisão global no bucket genérico `anonymous` (embora clientes com o mesmo `User-Agent` e mesma rota ainda compartilhem o bucket daquela partição específica).
+  4. Fallback final: `anonymous`.
 
 #### Requisitos de Configuração de Proxy Reverso (Nginx / Cloudflare)
-Para garantir que o Rate Limiter identifique o cliente real sem permitir falsificação de identidade (IP Spoofing), o proxy reverso de borda deve repassar os cabeçalhos de forma segura:
+Para garantir que o Rate Limiter identifique o cliente real sem permitir falsificação de identidade (IP Spoofing), configure `GATEWAY_TRUSTED_PROXY_HOPS` exatamente igual ao número de proxies reversos confiáveis à frente do Gateway e garanta que o Gateway não aceite tráfego direto da internet quando `hops >= 1`:
 
 ```nginx
-# Configuração para Nginx upstream ao API Gateway (Cenário de Proxy Único)
-# IMPORTANTE: Sobrescreve o cabeçalho X-Forwarded-For com o IP real da conexão ($remote_addr)
-proxy_set_header X-Real-IP $remote_addr;
+# Exemplo para Nginx upstream ao API Gateway (GATEWAY_TRUSTED_PROXY_HOPS=1)
+# Sobrescreve ou anexa após o proxy de borda confiável
 proxy_set_header X-Forwarded-For $remote_addr;
 ```
 
 ```nginx
-# Configuração para Nginx operando atrás de CDN/Cloudflare
-# IMPORTANTE: Requer aceitar conexões apenas dos IPs oficiais da Cloudflare para evitar spoofing!
-# Consulte a lista completa e dinâmica de CIDRs em: https://www.cloudflare.com/ips/
+# Exemplo para Nginx operando atrás de CDN/Cloudflare
+# Aceite conexões apenas dos CIDRs oficiais da Cloudflare (https://www.cloudflare.com/ips/)
 set_real_ip_from 173.245.48.0/20;
 set_real_ip_from 103.21.244.0/22;
 # (...demais faixas CIDR IPv4 e IPv6 oficiais da Cloudflare...)
 real_ip_header CF-Connecting-IP;
 
-proxy_set_header X-Real-IP $remote_addr;
 proxy_set_header X-Forwarded-For $remote_addr;
 ```
 
-> [!WARNING]
-> **Prevenção de Spoofing via `X-Forwarded-For`:**  
-> Tratar o primeiro IP de `X-Forwarded-For` como identidade só é seguro se o proxy de borda **SOBRESCREVER** o header (`proxy_set_header X-Forwarded-For $remote_addr;`). **Nunca utilize `$proxy_add_x_forwarded_for`** quando o rate limit confia no primeiro IP, pois essa diretiva preserva o header enviado pelo cliente e apenas concatena o IP real ao final (`<ip-injetado-pelo-atacante>, <ip-real>`), permitindo que um invasor falsifique sua identidade a cada requisição. O Gateway também não pode ficar acessível diretamente da internet, apenas a partir do proxy confiável.
-> 
-> Caso a Cloudflare seja conectada **diretamente** ao API Gateway (sem Nginx intermediário), como o comportamento padrão da CDN é concatenar ao `X-Forwarded-For`, deve-se configurar uma *Cloudflare Transform Rule (Modify Request Header)* para sobrescrever `X-Real-IP` com `http.request.headers["cf-connecting-ip"][0]`, ou usar Nginx intermediário com `real_ip_header CF-Connecting-IP;`.
-
-> [!NOTE]
-> **Comportamento Atual vs Ponto de Melhoria no Código (RateLimitConfig):**  
-> O `RateLimitConfig` faz parsing manual do primeiro elemento não-em-branco de `X-Forwarded-For.split(",")`. Em arquiteturas com múltiplos proxies em cadeia, a boa prática recomendada para o Spring Cloud Gateway é utilizar `XForwardedRemoteAddressResolver.maxTrustedIndex(n)` (que avalia a cadeia pela direita com base em `n` saltos confiáveis), tornando a extração imune a cabeçalhos malformados ou múltiplos proxies intermediários. A documentação instrui a configuração segura necessária para o comportamento atual da aplicação e anota o uso de `maxTrustedIndex` como oportunidade de evolução técnica futura no código.
-
 ### B. Telemetria Redis Resiliente e Proteção contra Log Storms
-O Gateway registra métricas de atividade de tráfego através do [`ActivityFilter.java`](../../apps/api-gateway/src/main/java/gateway/filter/ActivityFilter.java) e do scheduler em segundo plano [`ActivityPurgeScheduler.java`](../../apps/api-gateway/src/main/java/gateway/telemetry/ActivityPurgeScheduler.java):
-* **Expurgo Periódico Desacoplado:** A limpeza dos registros com mais de 1 hora no Sorted Set (`ATIVIDADE_ZSET`) é executada assincronamente a cada 5 minutos (`@Scheduled(fixedRate = 300_000)`), eliminando o overhead de expurgo síncrono durante as requisições HTTP dos usuários.
-* **Circuito Não-Bloqueante & Supressão de Logs:** Na thread reativa do filtro, a operação de escrita Redis utiliza `onErrorResume`, garantindo que uma indisponibilidade temporária do Redis não bloqueie ou degrade as requisições dos clientes. O tratamento de erro emprega um circuito de throttling (`AtomicLong lastLogTimestamp`) que emite no máximo um warning no log a cada 10 segundos (`LOG_SUPPRESSION_INTERVAL_MS = 10_000`), prevenindo tempestades de logs (*log storms*) e saturação de I/O em disco.
+O Gateway registra métricas de atividade de tráfego através do [`ActivityFilter.java`](../../apps/api-gateway/src/main/java/gateway/filter/ActivityFilter.java) em buckets `O(1)` por minuto (`system:activity:bucket:<epochMinute>`):
+* **Memória `O(1)` e TTL Atômico via Script Lua:** Cada requisição incrementa o contador do minuto corrente por meio do script Lua [`TelemetriaKeys.ATIVIDADE_INCREMENT_LUA`](../../apps/common-lib/src/main/java/common/telemetry/TelemetriaKeys.java) (`INCR` + `EXPIRE` de 1 hora quando `count == 1` ou `TTL < 0`), eliminando chaves órfãs sem TTL, dispensando schedulers de expurgo e mantendo consumo de memória constante por minuto.
+* **Circuito Não-Bloqueante, Timeout Fail-Open & Supressão de Logs:** Na thread reativa do filtro, a chamada Redis é limitada por `.timeout(200ms)` seguido de `onErrorResume`, garantindo que indisponibilidade ou lentidão do Redis não bloqueie as requisições dos clientes. O tratamento de erro emprega um circuito de throttling (`AtomicLong lastLogTimestamp`) que emite no máximo um warning no log a cada 10 segundos (`LOG_SUPPRESSION_INTERVAL_MS = 10_000`), prevenindo tempestades de logs (*log storms*) e saturação de I/O em disco.
+* **Granularidade de 1 Minuto e Limite de Borda (Trade-off Aceito):** Na leitura da janela de 1 hora, [`RedisAtividadeSistemaAdapter.java`](../../apps/inv-service/src/main/java/inv/dashboard/infrastructure/redis/RedisAtividadeSistemaAdapter.java) soma exatamente `60` buckets (`agoraEpochMinuto` até `agoraEpochMinuto - 59`), coerente com o TTL de 1 hora (`ATIVIDADE_BUCKET_TTL`) definido no primeiro incremento de cada minuto. Fora da virada exata do minuto, a janela efetiva cobre entre `59m00s` e `59m59s` (subcontagem máxima de `59s` na borda mais antiga, sem risco de supercontar eventos com mais de 1 hora). Esse comportamento é aceito para a métrica operacional do dashboard em troca do consumo constante `O(1)` no Redis.
 
 ### C. Mapeamento e Precedência de Rotas ([`application.properties`](../../apps/api-gateway/src/main/resources/application.properties))
-* **`order: 1` — `inv-webhook`:** Intercepta `/pagamentos/webhook/**` e encaminha diretamente para `http://inv-service:8083`. **Isenta de `RequestRateLimiter`** para garantir que notificações legítimas de operadoras parceiras de pagamento não sofram bloqueio por estouro de cota.
+* **`order: 1` — `inv-webhook`:** Intercepta `/pagamentos/webhook/**` e encaminha diretamente para `http://inv-service:8083`. **Isenta de `RequestRateLimiter`** (e `permitAll()` no Gateway) para garantir que notificações legítimas de operadoras parceiras de pagamento não sofram bloqueio por estouro de cota; a autenticação da requisição ocorre no `inv-service` via cadeia dedicada **HMAC-SHA256 + anti-replay** (`WebhookSecurityConfig` / `WebhookHmacFilter`).
 * **`order: 2` — `inv-service`:** Roteamento dos recursos de negócio (`/produtos/**`, `/vendas/**`, `/movimentacoes/**`, `/dashboard/**`, `/pagamentos/**`) com filtro `RequestRateLimiter` ativo (replenishRate: 10, burstCapacity: 20).
-* **`order: 0` — `auth-service`:** Encaminhamento de autenticação e contas (`/oauth2/**`, `/usuarios/**`) com `RequestRateLimiter` ativo (replenishRate: 5, burstCapacity: 10).
-* **Documentação OpenAPI Agregada:** Rotas internas `auth-docs` (`order: 3`) e `inv-docs` (`order: 4`) consolidam as especificações OpenAPI downstream.
+* **`order: 0` — `auth-service`:** Encaminhamento de autenticação e contas (`/oauth2/**`, `/usuarios/**`) com `RequestRateLimiter` ativo (replenishRate: 5, burstCapacity: 10). Cobre inclusive `POST /oauth2/logout`, que existe para atravessar a rota `/oauth2/**` do Gateway e receber automaticamente o cookie `refresh_token` emitido com `Path=/oauth2`.
+* **Documentação OpenAPI Agregada:** Rotas internas `auth-docs` (`order: 3`) e `inv-docs` (`order: 4`) consolidam as especificações OpenAPI downstream (`springdoc.api-docs.enabled=${SPRINGDOC_ENABLED:false}` e `springdoc.swagger-ui.enabled=${SPRINGDOC_ENABLED:false}` desabilitados por padrão nos serviços e habilitados via `SPRINGDOC_ENABLED=true` no Compose local).
+* **Actuator e Cabeçalhos de Segurança no Gateway ([`GatewaySecurityConfig.java`](../../apps/api-gateway/src/main/java/gateway/config/GatewaySecurityConfig.java)):** Expõe apenas `health,info` (`management.endpoints.web.exposure.include=health,info`) com `management.endpoint.health.show-details=${MANAGEMENT_HEALTH_SHOW_DETAILS:when-authorized}`. Apenas `/actuator/health` e `/actuator/info` são públicos (`permitAll()`); qualquer outra rota `/actuator/**` exige JWT com autoridade `ROLE_ADMIN` (claim `"roles"` mapeada sem prefixo via `ReactiveJwtAuthenticationConverterAdapter`). O Gateway também aplica cabeçalho `Content-Security-Policy` na borda.
 
 ---
 
@@ -123,24 +111,57 @@ O payload do Access Token carrega os dados de identidade para que os Resource Se
 | :--- | :--- | :--- |
 | `/vendas/**` (`POST /vendas`, `GET /vendas/{id}/status`, `GET /vendas/aberta`, `POST /vendas/{id}/cancelar`) | `.anyRequest().authenticated()` + `@PreAuthorize("hasRole('ADMIN')")` na classe `VendaController` | `ROLE_ADMIN` autorizado; `ROLE_USER` recebe HTTP 403 (`ProblemDetail`); ausente/inválido recebe HTTP 401. |
 | `POST /produtos` | `.anyRequest().authenticated()` + `@PreAuthorize("hasRole('ADMIN')")` no método `ProdutoController.criar` | `ROLE_ADMIN` autorizado; `ROLE_USER` recebe HTTP 403 (`ProblemDetail`); ausente/inválido recebe HTTP 401. |
-| `GET /produtos*`, `GET /movimentacoes`, `GET /dashboard/stats`, `POST /pagamentos/intencao/{vendaId}`, `GET /pagamentos/{id}/status` | `.anyRequest().authenticated()` | Qualquer JWT válido (`ROLE_ADMIN` ou `ROLE_USER`) autenticado; ausente/inválido recebe HTTP 401. |
-| `/pagamentos/webhook/**`, `/actuator/**`, `/v3/api-docs/**`, `/swagger-ui/**`, `/swagger-ui.html` | `.permitAll()` | Acesso público sem Bearer token (webhooks isentos de rate limit no Gateway). |
+| `GET /movimentacoes` | `.anyRequest().authenticated()` + `@PreAuthorize("hasRole('ADMIN')")` na classe `MovimentacaoController` | `ROLE_ADMIN` autorizado; `ROLE_USER` recebe HTTP 403 (`ProblemDetail`); ausente/inválido recebe HTTP 401. |
+| `GET /dashboard/stats` | `.anyRequest().authenticated()` + `@PreAuthorize("hasRole('ADMIN')")` na classe `DashboardController` | `ROLE_ADMIN` autorizado; `ROLE_USER` recebe HTTP 403 (`ProblemDetail`); ausente/inválido recebe HTTP 401. |
+| `POST /pagamentos/intencao/{vendaId}`, `GET /pagamentos/{id}/status` | `.anyRequest().authenticated()` + `@PreAuthorize("hasRole('ADMIN')")` nos métodos de `PagamentoController` | `ROLE_ADMIN` autorizado; `ROLE_USER` recebe HTTP 403 (`ProblemDetail`); ausente/inválido recebe HTTP 401. |
+| `GET /admin/outbox/quarantined`, `GET /admin/outbox/{id}`, `POST /admin/outbox/{id}/replay` | `.anyRequest().authenticated()` + `@PreAuthorize("hasRole('ADMIN')")` em `OutboxAdminController` | JWT Bearer com `ROLE_ADMIN` autorizado. JWT válido sem a autoridade exigida recebe HTTP 403. Token ausente ou inválido recebe HTTP 401. |
+| `GET /produtos*` (`GET /produtos`, `GET /produtos/{id}`, `GET /produtos/ean/{ean}`) | `.anyRequest().authenticated()` | Qualquer JWT válido (`ROLE_ADMIN` ou `ROLE_USER`) autenticado; ausente/inválido recebe HTTP 401. |
+| `/pagamentos/webhook/**` (`POST /pagamentos/webhook/confirmar/{pagamentoId}`, `POST /pagamentos/webhook/falhar/{pagamentoId}`) | Cadeia dedicada `@Order(1)` (`WebhookSecurityConfig` + `WebhookHmacFilter`), CSRF desabilitado e sessão `STATELESS` | Autenticação obrigatória por `HMAC-SHA256` (`X-Webhook-Timestamp` único com janela padrão `300s`, `X-Webhook-Signature` única em hex minúsculo de 64 caracteres com ou sem prefixo `sha256=`, corpo ≤ `64 KiB` ou HTTP `413`). Fail-closed (`401`) se `PAGAMENTO_WEBHOOK_HMAC_SECRET` estiver vazio, janela `< 0` ou com apenas Bearer JWT; concede autoridade `ROLE_WEBHOOK`. |
+| `/actuator/**`, `/v3/api-docs/**`, `/swagger-ui/**`, `/swagger-ui.html` | `.permitAll()` na cadeia `@Order(2)` (`SecurityConfig`) | Acesso público sem Bearer token (SpringDoc desabilitado por padrão via `${SPRINGDOC_ENABLED:false}`; detalhes de health via `${MANAGEMENT_HEALTH_SHOW_DETAILS:when-authorized}`). |
+
+#### Operações administrativas da Outbox
+
+| Operação | Resposta com `ROLE_ADMIN` |
+| :--- | :--- |
+| `GET /admin/outbox/quarantined` | HTTP 200. `page` começa em 0 e valores negativos são normalizados para 0. `size` tem padrão 20, volta a 20 quando menor que 1 e tem teto 100. |
+| `GET /admin/outbox/{id}` | HTTP 200 com os dados do registro, incluindo o payload, ou HTTP 404 quando o ID não existe. |
+| `POST /admin/outbox/{id}/replay` | HTTP 200 ao recolocar um registro em quarentena no estado `PENDING` para publicação assíncrona, HTTP 404 para ID inexistente ou HTTP 409 para registro fora da quarentena. |
+
+O `api-gateway` não tem rota para `/admin/outbox/**`. As operações chegam diretamente ao `inv-service`, cuja porta o Compose publica no host somente em loopback (`127.0.0.1:8083:8083`). Em outros ambientes, onde essa porta estiver acessível na rede, o JWT e a exigência de `ROLE_ADMIN` continuam sendo aplicados pelo próprio serviço, sem passar pelo controle de tráfego do Gateway.
 
 ### C. Cobertura da Cadeia Real de Filtros (`springSecurityFilterChain`)
 
-Para impedir regressões mascaradas por testes que desabilitam filtros (`addFilters = false`), o `inv-service` mantém suítes que sobem a cadeia real de filtros JWT (`SecurityConfig` + `GlobalExceptionHandler` + chaves RSA geradas em runtime via `RsaKeyUtils`):
+Para impedir regressões mascaradas por testes que desabilitam filtros (`addFilters = false`), o `inv-service` mantém suítes que sobem a cadeia real de filtros JWT (`SecurityConfig` + `GlobalExceptionHandler` + chaves RSA geradas em runtime via `RsaKeyUtils`) e a cadeia HMAC dos webhooks (`WebhookSecurityConfig` + `WebhookHmacFilter`):
 
 * **[`VendaSecurityFilterTest`](../../apps/inv-service/src/test/java/inv/checkout/infrastructure/web/controller/VendaSecurityFilterTest.java):** cobre `POST /vendas`, `GET /vendas/{id}/status`, `GET /vendas/aberta` e `POST /vendas/{id}/cancelar` (`ROLE_ADMIN` → `200`/`204`; `ROLE_USER` → `403 ProblemDetail` com `title: "Acesso Negado"` e `verifyNoInteractions` no service; token ausente, sem `Bearer`, malformado, expirado ou de chave não confiável → `401`).
 * **[`ProdutoSecurityFilterTest`](../../apps/inv-service/src/test/java/inv/inventory/infrastructure/web/controller/ProdutoSecurityFilterTest.java):** cobre a mesma matriz para `POST /produtos`.
-* **[`PagamentoSecurityFilterTest`](../../apps/inv-service/src/test/java/inv/checkout/infrastructure/web/controller/PagamentoSecurityFilterTest.java):** valida acesso autenticado a `/pagamentos/intencao/{vendaId}` e `/pagamentos/{id}/status`, liberação pública dos webhooks `/pagamentos/webhook/**` e rejeição `401` sem credencial válida.
+* **[`DashboardSecurityFilterTest`](../../apps/inv-service/src/test/java/inv/dashboard/infrastructure/web/DashboardSecurityFilterTest.java):** cobre `GET /dashboard/stats` (`ROLE_ADMIN` → `200`; `ROLE_USER` → `403 ProblemDetail`; sem credencial válida → `401`).
+* **[`MovimentacaoSecurityFilterTest`](../../apps/inv-service/src/test/java/inv/inventory/infrastructure/web/controller/MovimentacaoSecurityFilterTest.java):** cobre `GET /movimentacoes` (`ROLE_ADMIN` → `200`; `ROLE_USER` → `403 ProblemDetail`; sem credencial válida → `401`).
+* **[`PagamentoSecurityFilterTest`](../../apps/inv-service/src/test/java/inv/checkout/infrastructure/web/controller/PagamentoSecurityFilterTest.java):** valida acesso com `ROLE_ADMIN` (e `403` para `ROLE_USER`) em `/pagamentos/intencao/{vendaId}` e `/pagamentos/{id}/status`, autenticação HMAC-SHA256 + anti-replay em `/pagamentos/webhook/**`, rejeição `401` quando enviado apenas JWT sem HMAC ao webhook e `401` sem credencial válida.
 
 ---
 
-## 4. Gerenciamento Seguro de Refresh Tokens
+## 4. Gerenciamento Seguro de Refresh Tokens, Proteção de Login e Fronteiras Aceitas
 
 Para mitigar riscos de roubo de sessão em navegadores:
-* O Refresh Token é transportado exclusivamente através de cookies com flag **`HttpOnly`** e política de **`SameSite`** configurável (`Lax` em DEV / `Strict` em PROD).
-* Filtros dedicados ([`RefreshTokenCookieFilter.java`](../../apps/auth-service/src/main/java/auth/security/filter/RefreshTokenCookieFilter.java) e [`CookieRefreshTokenRequestFilter.java`](../../apps/auth-service/src/main/java/auth/security/filter/CookieRefreshTokenRequestFilter.java)) interceptam a renovação de sessão de forma transparente para o Front-end.
+* O Refresh Token é transportado exclusivamente através de cookies com flag **`HttpOnly`**, **`Secure` ativo por padrão** (`auth.cookie.secure=${AUTH_COOKIE_SECURE:true}`, sobrescrito para `false` apenas no Compose local HTTP) e política **`SameSite`** definida em `auth.cookie.same-site=Lax` por padrão (ou `None` com `Secure=true` em cenários cross-site HTTPS).
+* O cookie ativo `refresh_token` é emitido com **`Path=/oauth2`** (`Max-Age=86400`), expirando explicitamente o cookie legado `Path=/oauth2/token` (`Max-Age=0`) tanto na emissão de novos tokens quanto no logout para não sombrear o cookie novo durante a rotação (`reuseRefreshTokens(false)`).
+* Os filtros dedicados ([`RefreshTokenCookieFilter.java`](../../apps/auth-service/src/main/java/auth/security/filter/RefreshTokenCookieFilter.java) e [`CookieRefreshTokenRequestFilter.java`](../../apps/auth-service/src/main/java/auth/security/filter/CookieRefreshTokenRequestFilter.java)) têm o registro global de Servlet desabilitado (`FilterRegistrationBean.setEnabled(false)`) para executar exclusivamente na cadeia do Authorization Server (`@Order(1)`), avaliam `POST /oauth2/token` pelo caminho normalizado (`AntPathRequestMatcher`) e aplicam falha fechada: `CookieRefreshTokenRequestFilter` rejeita múltiplos cabeçalhos `Origin`/`Referer` (`403`) e `RefreshTokenCookieFilter` responde `HTTP 500 {"error":"server_error"}` em JSON inválido, chaves duplicadas, *trailing tokens* ou `refresh_token` nulo, em branco ou não textual, além de injetar `Cache-Control: no-store` e `Pragma: no-cache`.
+
+### A. Proteção contra Brute Force no `/login` e Hardening da Página de Login
+* **Lockout por `(username normalizado, IP)`:** O [`LoginLockoutFilter.java`](../../apps/auth-service/src/main/java/auth/security/filter/LoginLockoutFilter.java) consulta o [`LoginAttemptService.java`](../../apps/auth-service/src/main/java/auth/security/LoginAttemptService.java) antes da validação de credenciais (evitando custo de `BCrypt` sob ataque e respondendo com o mesmo redirect `/login?error` para contas existentes e inexistentes). O estado em memória é limitado por LRU (`auth.login.lockout.max-entries:10000`), compacta componentes extensos de chave via SHA-256 e aplica janela/bloqueio configuráveis (`max-attempts:5`, `duration-minutes:15`).
+* **Anti-Spoofing de IP e Path:** O [`ClientIpResolver.java`](../../apps/auth-service/src/main/java/auth/security/ClientIpResolver.java) desembrulha wrappers de requisição (como `ForwardedHeaderFilter`) e lê `auth.login.lockout.trusted-proxy-hops` (padrão `0`), impedindo bypass por rotação de `X-Forwarded-For`; `server.forward-headers-strategy=${SERVER_FORWARD_HEADERS_STRATEGY:none}` é `none` por padrão e no Compose local. Quando `trusted-proxy-hops >= 1`, o `ClientIpResolver` consolida múltiplas linhas `X-Forwarded-For` ignorando tokens vazios antes de contar os saltos pela direita (diferente do `RateLimitConfig` do API Gateway, no qual o `XForwardedRemoteAddressResolver` descarta múltiplos headers `X-Forwarded-For` e recua para `remoteAddress`). A detecção da rota `/login` também cobre parâmetros de matriz (ex.: `/login;jsessionid=...`).
+* **CSP e CSS Local sem CDN:** A página [`login.html`](../../apps/auth-service/src/main/resources/templates/login.html) utiliza exclusivamente a folha local [`login.css`](../../apps/auth-service/src/main/resources/static/css/login.css) (liberada publicamente via `/css/**`), sem scripts externos ou inline, protegida pelo cabeçalho `Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'`.
+* **Validação de Redirects, Callbacks OAuth2 e Chaves RSA:** O [`FrontendOrigin.java`](../../apps/auth-service/src/main/java/auth/security/FrontendOrigin.java) unifica a validação de `Origin`/`Referer` (`acceptsHeader`) e redirecionamento pós-login (`resolvePostLoginRedirect` / `acceptsRedirect`), preservando `/oauth2/authorize?...` como caminho relativo sem expor hosts externos e rejeitando URIs opacas, `userInfo`, caracteres de controle ISO e barra invertida (`\`) inclusive sob codificação percentual múltipla em `rawAuthority`, `path`, `query` ou `fragment`. O [`InitialSeedConfig.java`](../../apps/auth-service/src/main/java/auth/config/InitialSeedConfig.java) parametriza e sincroniza as URIs de callback via `auth.oauth2.client.redirect-uris` (`${AUTH_OAUTH2_CLIENT_REDIRECT_URIS:${frontend.base-url}/authorized}`), e `SecurityConfig.jwkSource` exige chaves RSA configuradas fora dos perfis `dev`/`test` (lançando `IllegalStateException` no startup caso ausentes).
+
+### B. Fronteiras de CSRF, Logout e Revogação no Servidor
+* **Cadeia OAuth2 vs. Cadeia Padrão (`SecurityConfig`):**
+  * A cadeia OAuth2 (`authorizationServerSecurityFilterChain`, `@Order(1)`) mantém `.csrf(AbstractHttpConfigurer::disable)`, confiando na validação estrita de cabeçalho único `Origin`/`Referer` em [`CookieRefreshTokenRequestFilter.java`](../../apps/auth-service/src/main/java/auth/security/filter/CookieRefreshTokenRequestFilter.java) combinada aos atributos `HttpOnly`, `Secure` e `SameSite` do cookie `refresh_token`.
+  * A cadeia padrão (`defaultSecurityFilterChain`, `@Order(2)`) habilita `.oauth2ResourceServer().jwt(...)` para autenticar Bearer JWT em `/usuarios/**` e **removeu a exceção ampla de CSRF para `/oauth2/**`** (isentando apenas `/usuarios/register`, `/usuarios/forgot-password`, `/usuarios/reset-password`, `/api/**`, `/actuator/**` e `LOGOUT_REQUEST_MATCHER`); qualquer outra rota mutável sob `/oauth2/**` que alcance a cadeia padrão exige token CSRF válido.
+* **Logout em `POST /oauth2/logout` e `POST /logout` (`LOGOUT_REQUEST_MATCHER`):**
+  * `POST /oauth2/logout` existe para atravessar a rota `/oauth2/**` do API Gateway e receber automaticamente o cookie `refresh_token` emitido com `Path=/oauth2` (mantendo também `POST /logout` para compatibilidade). Ambos os paths utilizam `AntPathRequestMatcher` normalizado, passam pelo `logoutOriginValidationFilter` (validação estrita de cabeçalho único `Origin`/`Referer` via `FrontendOrigin`) e acionam o [`CookieClearingLogoutHandler.java`](../../apps/auth-service/src/main/java/auth/security/handler/CookieClearingLogoutHandler.java), que revoga no servidor (`OAuth2AuthorizationService.remove`) todas as autorizações correspondentes aos cookies `refresh_token` presentes (com fallback pelo cabeçalho `Authorization: Bearer`) e expira os cookies `refresh_token` (`/oauth2` e `/oauth2/token`) e `JSESSIONID`.
+  * **Contrato futuro para o `petshop-frontend`:** Caso a proteção CSRF double-submit venha a ser habilitada em `/oauth2/token`, `/oauth2/logout` ou `/logout`, o frontend precisará ler o cookie `XSRF-TOKEN` emitido pelo `CookieCsrfTokenRepository` e enviar o cabeçalho **`X-XSRF-TOKEN`** em cada requisição mutável (`POST /oauth2/token` com `grant_type=refresh_token`, `POST /oauth2/logout` e `POST /logout`) usando `credentials: 'include'`.
+* **Armazenamento de `refresh_token` em `oauth2_authorization` (risco aceito):** O `JdbcOAuth2AuthorizationService` (configurado com `OAuth2AuthorizationServerJackson2Module` e `LongMixin` para desserialização segura) permanece sem camada customizada de hash na coluna `refresh_token_value`. Esse risco é explicitamente aceito sob a condição operacional de manter acesso estritamente restrito ao banco `postgres-auth` (credenciais dedicadas de menor privilégio, isolamento em rede interna sem exposição pública de porta em produção e proteção de backups).
 
 ---
 
@@ -240,6 +261,8 @@ Atualiza configurações visuais do operador autenticado (suporta JWT via `user_
       "confirmPassword": "NovaSenhaSegura123!"
     }
     ```
+  - Tanto `RegisterRequest` quanto `ResetPasswordRequest` exigem senha forte entre `8` e `72` caracteres (limite do `BCrypt`), contendo dígito, letra minúscula, letra maiúscula, caractere especial (`[@#$%^&+=!]`) e sem espaços (`RegisterRequest.nome` exige ainda de `3` a `100` caracteres sem `<>\r\n\p{Cntrl}`).
+  - Ao concluir a redefinição, `AuthService.resetPassword` revoga transacionalmente todas as autorizações OAuth2 ativas do usuário em `oauth2_authorization` (`DELETE FROM oauth2_authorization WHERE principal_name = ?`).
   - **Respostas:**
     - **HTTP 200 OK:** Senha alterada com sucesso (`{"message": "Senha alterada com sucesso!"}`).
     - **HTTP 400 Bad Request (RFC 7807):** Se as senhas divergirem (`detail: "As senhas não conferem."`) ou o token estiver expirado (`detail: "Token expirado"`).

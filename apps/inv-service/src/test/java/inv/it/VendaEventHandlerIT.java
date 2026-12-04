@@ -7,9 +7,11 @@ package inv.it;
 
 import common.exception.BusinessException;
 import inv.InvServiceApplication;
+import inv.checkout.domain.model.Pagamento;
 import inv.checkout.domain.model.StatusVenda;
 import inv.checkout.domain.model.Venda;
 import inv.checkout.infrastructure.messaging.VendaEventHandler;
+import inv.checkout.infrastructure.persistence.PagamentoRepository;
 import inv.checkout.infrastructure.persistence.VendaRepository;
 import inv.checkout.infrastructure.web.dto.ItemVendaRequest;
 import inv.checkout.infrastructure.web.dto.VendaRequest;
@@ -30,6 +32,7 @@ import org.junit.jupiter.api.Test;
 import inv.finance.infrastructure.messaging.LancamentoRegistradoEvent;
 import inv.finance.infrastructure.messaging.VendaPagaEventListener;
 import inv.shared.event.VendaPagaEvent;
+import org.springframework.amqp.core.Message;
 import org.springframework.amqp.rabbit.connection.ConnectionFactory;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -63,7 +66,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 @RecordApplicationEvents
 @Testcontainers
-@SpringBootTest(classes = InvServiceApplication.class)
+@SpringBootTest(classes = InvServiceApplication.class, properties = "inv.scheduling.enabled=false")
 class VendaEventHandlerIT {
 
     @Container
@@ -105,6 +108,9 @@ class VendaEventHandlerIT {
 
     @Autowired
     private VendaRepository vendaRepository;
+
+    @Autowired
+    private PagamentoRepository pagamentoRepository;
 
     @Autowired
     private MovimentacaoRepository movimentacaoRepository;
@@ -171,7 +177,8 @@ class VendaEventHandlerIT {
                 {"vendaId":%d,"pagamentoId":%d}
                 """.formatted(venda.getId(), pagamentoId);
 
-        assertThatThrownBy(() -> vendaEventHandler.handlePagamentoConfirmado(payload))
+        assertThatThrownBy(() -> vendaEventHandler.handlePagamentoConfirmado(
+                new Message(payload.getBytes(java.nio.charset.StandardCharsets.UTF_8))))
                 .isInstanceOf(RuntimeException.class)
                 .hasCauseInstanceOf(BusinessException.class)
                 .rootCause()
@@ -227,7 +234,8 @@ class VendaEventHandlerIT {
 
         // Ação / Gatilho: Invocar vendaEventHandler.handlePagamentoConfirmado(payload)
         // Asserção: Executa sem lançar DataIntegrityViolationException ou UnexpectedRollbackException
-        vendaEventHandler.handlePagamentoConfirmado(payload);
+        vendaEventHandler.handlePagamentoConfirmado(
+                new Message(payload.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
 
         // Asserção: Transação conclui com sucesso
         // 1. Venda transiciona para CONCLUIDA, valor_pago atualizado
@@ -316,5 +324,127 @@ class VendaEventHandlerIT {
                 .filter(e -> e.vendaId().equals(venda.getId()))
                 .count();
         assertThat(eventosPublicados).isEqualTo(1);
+    }
+
+    @Test
+    @DisplayName("P2-#2 — Dois CARTAO_DEBITO parciais de 60,00 em voo para venda de 100,00: deduz saldo pendente e marca 2º como excedente sem troco")
+    void doisCartoesParciaisEmVooDevemMarcarSegundoComoExcedenteSemTrocoEAbaixarSaldoDevedor() {
+        Produto produto = new Produto();
+        produto.setNome("Ração Cartão Parcial Em Voo");
+        produto.setCodigoBarras("7890000000104");
+        produto.setUnidadeMedida(UnidadeMedida.UN);
+        produto.setPrecoVenda(new BigDecimal("50.00"));
+        produto.setEstoqueDisponivel(new BigDecimal("10.000"));
+        produto.setEstoqueReservado(new BigDecimal("0.000"));
+        produto.setEstoqueMinimo(new BigDecimal("2.000"));
+        produto = produtoRepository.saveAndFlush(produto);
+
+        Venda venda = vendaService.iniciarVenda(new VendaRequest(List.of(
+                new ItemVendaRequest(produto.getId(), new BigDecimal("2.000"))
+        )));
+        Long vendaId = venda.getId();
+
+        Long pagIdA = pagamentoService.criarIntencaoPagamento(
+                vendaId, MetodoPagamento.CARTAO_DEBITO, new BigDecimal("60.00"), UUID.randomUUID());
+        Long pagIdB = pagamentoService.criarIntencaoPagamento(
+                vendaId, MetodoPagamento.CARTAO_DEBITO, new BigDecimal("60.00"), UUID.randomUUID());
+
+        pagamentoService.confirmarPagamentoWebhook(pagIdA, new BigDecimal("60.00"), "NSU-DEBITO-A");
+
+        assertThatThrownBy(() -> pagamentoService.criarIntencaoPagamento(
+                vendaId, MetodoPagamento.CARTAO_DEBITO, new BigDecimal("60.00"), UUID.randomUUID()))
+                .isInstanceOf(BusinessException.class)
+                .hasMessageContaining("saldo devedor atual da venda (40.00)");
+
+        pagamentoService.confirmarPagamentoWebhook(pagIdB, new BigDecimal("60.00"), "NSU-DEBITO-B");
+
+        String payloadA = "{\"vendaId\":%d,\"pagamentoId\":%d}".formatted(vendaId, pagIdA);
+        String payloadB = "{\"vendaId\":%d,\"pagamentoId\":%d}".formatted(vendaId, pagIdB);
+
+        vendaEventHandler.handlePagamentoConfirmado(new Message(payloadA.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        vendaEventHandler.handlePagamentoConfirmado(new Message(payloadB.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+
+        Venda vendaFinal = vendaRepository.findById(vendaId).orElseThrow();
+        assertThat(vendaFinal.getStatus()).isEqualTo(StatusVenda.AGUARDANDO_PAGAMENTO);
+        assertThat(vendaFinal.getValorPago()).isEqualByComparingTo("60.00");
+        assertThat(vendaFinal.getValorTroco()).isEqualByComparingTo("0.00");
+
+        Pagamento pagA = pagamentoRepository.findById(pagIdA).orElseThrow();
+        Pagamento pagB = pagamentoRepository.findById(pagIdB).orElseThrow();
+        assertThat(pagA.isContabilizado()).isTrue();
+        assertThat(pagA.isExcedente()).isFalse();
+        assertThat(pagB.isExcedente()).isTrue();
+        assertThat(pagB.isContabilizado()).isFalse();
+
+        List<LancamentoFinanceiro> lancamentos = lancamentoRepository.findAll();
+        assertThat(lancamentos).hasSize(1);
+        assertThat(lancamentos.getFirst().getVendaId()).isEqualTo(vendaId);
+        assertThat(lancamentos.getFirst().getValor()).isEqualByComparingTo("60.00");
+    }
+
+    @Test
+    @DisplayName("PIX como meio eletrônico — Rejeita intenção acima do saldo e marca 2º PIX de 60,00 como excedente sem troco nem segundo VendaPagaEvent")
+    void doisPixParciaisEmVooDevemMarcarSegundoComoExcedenteSemTrocoEAbaixarSaldoDevedor() {
+        Produto produto = new Produto();
+        produto.setNome("Ração PIX Parcial Em Voo");
+        produto.setCodigoBarras("7890000000105");
+        produto.setUnidadeMedida(UnidadeMedida.UN);
+        produto.setPrecoVenda(new BigDecimal("50.00"));
+        produto.setEstoqueDisponivel(new BigDecimal("10.000"));
+        produto.setEstoqueReservado(new BigDecimal("0.000"));
+        produto.setEstoqueMinimo(new BigDecimal("2.000"));
+        produto = produtoRepository.saveAndFlush(produto);
+
+        Venda venda = vendaService.iniciarVenda(new VendaRequest(List.of(
+                new ItemVendaRequest(produto.getId(), new BigDecimal("2.000"))
+        )));
+        Long vendaId = venda.getId();
+
+        assertThatThrownBy(() -> pagamentoService.criarIntencaoPagamento(
+                vendaId, MetodoPagamento.PIX, new BigDecimal("120.00"), UUID.randomUUID()))
+                .isInstanceOf(BusinessException.class)
+                .hasMessageContaining("saldo devedor atual da venda (100.00)");
+
+        Long pagIdA = pagamentoService.criarIntencaoPagamento(
+                vendaId, MetodoPagamento.PIX, new BigDecimal("60.00"), UUID.randomUUID());
+        Long pagIdB = pagamentoService.criarIntencaoPagamento(
+                vendaId, MetodoPagamento.PIX, new BigDecimal("60.00"), UUID.randomUUID());
+
+        pagamentoService.confirmarPagamentoWebhook(pagIdA, new BigDecimal("60.00"), "NSU-PIX-A");
+
+        assertThatThrownBy(() -> pagamentoService.criarIntencaoPagamento(
+                vendaId, MetodoPagamento.PIX, new BigDecimal("60.00"), UUID.randomUUID()))
+                .isInstanceOf(BusinessException.class)
+                .hasMessageContaining("saldo devedor atual da venda (40.00)");
+
+        pagamentoService.confirmarPagamentoWebhook(pagIdB, new BigDecimal("60.00"), "NSU-PIX-B");
+
+        String payloadA = "{\"vendaId\":%d,\"pagamentoId\":%d}".formatted(vendaId, pagIdA);
+        String payloadB = "{\"vendaId\":%d,\"pagamentoId\":%d}".formatted(vendaId, pagIdB);
+
+        vendaEventHandler.handlePagamentoConfirmado(new Message(payloadA.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        vendaEventHandler.handlePagamentoConfirmado(new Message(payloadB.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+
+        Venda vendaFinal = vendaRepository.findById(vendaId).orElseThrow();
+        assertThat(vendaFinal.getStatus()).isEqualTo(StatusVenda.AGUARDANDO_PAGAMENTO);
+        assertThat(vendaFinal.getValorPago()).isEqualByComparingTo("60.00");
+        assertThat(vendaFinal.getValorTroco()).isEqualByComparingTo("0.00");
+
+        Pagamento pagA = pagamentoRepository.findById(pagIdA).orElseThrow();
+        Pagamento pagB = pagamentoRepository.findById(pagIdB).orElseThrow();
+        assertThat(pagA.isContabilizado()).isTrue();
+        assertThat(pagA.isExcedente()).isFalse();
+        assertThat(pagB.isExcedente()).isTrue();
+        assertThat(pagB.isContabilizado()).isFalse();
+
+        long eventosVendaPaga = applicationEvents.stream(VendaPagaEvent.class)
+                .filter(e -> e.vendaId().equals(vendaId))
+                .count();
+        assertThat(eventosVendaPaga).isEqualTo(1);
+
+        List<LancamentoFinanceiro> lancamentos = lancamentoRepository.findAll();
+        assertThat(lancamentos).hasSize(1);
+        assertThat(lancamentos.getFirst().getVendaId()).isEqualTo(vendaId);
+        assertThat(lancamentos.getFirst().getValor()).isEqualByComparingTo("60.00");
     }
 }

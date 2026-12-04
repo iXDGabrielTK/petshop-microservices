@@ -19,9 +19,59 @@ jobs:
 
     steps:
       - name: Apagar versões antigas e untagged
-        uses: actions/delete-package-versions@v5
-        with:
-          package-name: '${{ github.event.repository.name }}/${{ matrix.service }}'
-          package-type: 'container'
-          min-versions-to-keep: 3
-          delete-only-untagged-versions: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OWNER: ${{ github.repository_owner }}
+          SERVICE: ${{ matrix.service }}
+          MIN_VERSIONS_TO_KEEP: 3
+          MAX_DELETIONS_PER_RUN: 100
+        run: |
+          set -euo pipefail
+
+          REPO_NAME="${GITHUB_REPOSITORY#*/}"
+          PACKAGE_NAME="${REPO_NAME,,}/${SERVICE,,}"
+          ENCODED_PACKAGE=$(python3 -c 'import urllib.parse, sys; print(urllib.parse.quote(sys.argv[1], safe=""))' "$PACKAGE_NAME")
+
+          OWNER_TYPE=$(gh api "/users/${OWNER}" --jq '.type')
+          if [ "$OWNER_TYPE" = "Organization" ]; then
+            BASE_PATH="/orgs/${OWNER}/packages/container/${ENCODED_PACKAGE}/versions"
+          else
+            BASE_PATH="/users/${OWNER}/packages/container/${ENCODED_PACKAGE}/versions"
+          fi
+
+          ERR_FILE=$(mktemp)
+          trap 'rm -f "$ERR_FILE"' EXIT
+
+          if ! VERSIONS_JSON=$(gh api "${BASE_PATH}?per_page=100" --paginate --slurp 2>"$ERR_FILE"); then
+            if grep -q "HTTP 404" "$ERR_FILE"; then
+              echo "Pacote ${PACKAGE_NAME} não encontrado no GHCR; nada para limpar."
+              exit 0
+            fi
+            cat "$ERR_FILE" >&2
+            exit 1
+          fi
+
+          IDS=$(printf '%s' "$VERSIONS_JSON" | jq -r \
+            --argjson keep "$MIN_VERSIONS_TO_KEEP" \
+            --argjson limit "$MAX_DELETIONS_PER_RUN" '
+            (add // [])
+            | map(select((.metadata.container.tags // []) | length == 0))
+            | sort_by(.created_at, .id)
+            | .[:(([length - $keep, 0] | max) | [., $limit] | min)]
+            | .[].id
+          ')
+
+          if [ -z "$IDS" ]; then
+            echo "Nenhuma versão untagged elegível para remoção em ${PACKAGE_NAME}."
+            exit 0
+          fi
+
+          DELETED=0
+          while IFS= read -r id; do
+            [ -n "$id" ] || continue
+            echo "Removendo versão untagged ${id} de ${PACKAGE_NAME}..."
+            gh api --method DELETE "${BASE_PATH}/${id}" </dev/null
+            DELETED=$((DELETED + 1))
+          done <<< "$IDS"
+
+          echo "Total de versões removidas em ${PACKAGE_NAME}: ${DELETED}"

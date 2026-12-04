@@ -5,69 +5,116 @@
  */
 package inv.shared.outbox.scheduler;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
-import inv.shared.outbox.model.Outbox;
-import inv.shared.outbox.repository.OutboxRepository;
-import org.springframework.amqp.rabbit.core.RabbitTemplate;
+import inv.shared.outbox.metrics.OutboxMetrics;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
-import org.springframework.transaction.annotation.Propagation;
-import org.springframework.transaction.annotation.Transactional;
 
-import java.util.logging.Logger;
+import java.time.Clock;
+import java.time.LocalDateTime;
+import java.util.concurrent.atomic.AtomicReference;
 
 @Component
 public class OutboxProcessor {
 
-    private final OutboxRepository outboxRepository;
-    private final RabbitTemplate rabbitTemplate;
-    private final ObjectMapper objectMapper;
+    private static final Logger log = LoggerFactory.getLogger(OutboxProcessor.class);
 
-    Logger logger = Logger.getLogger(OutboxProcessor.class.getName());
+    private final OutboxDeliveryStep deliveryStep;
+    private final OutboxFailureRecorder failureRecorder;
+    private final OutboxMetrics outboxMetrics;
+    private final Clock clock;
 
-    public OutboxProcessor(OutboxRepository outboxRepository, RabbitTemplate rabbitTemplate, ObjectMapper objectMapper) {
-        this.outboxRepository = outboxRepository;
-        this.rabbitTemplate = rabbitTemplate;
-        this.objectMapper = objectMapper;
+    OutboxProcessor(
+            OutboxDeliveryStep deliveryStep,
+            OutboxFailureRecorder failureRecorder,
+            OutboxMetrics outboxMetrics,
+            Clock clock) {
+        this.deliveryStep = deliveryStep;
+        this.failureRecorder = failureRecorder;
+        this.outboxMetrics = outboxMetrics;
+        this.clock = clock;
     }
 
-    /**
-     * Tenta processar a próxima mensagem da fila.
-     * Retorna TRUE se processou algo, FALSE se a fila estava vazia.
-     */
-    @Transactional(propagation = Propagation.REQUIRES_NEW)
-    public boolean processNext() {
-        // 1. Busca atômica com SKIP LOCKED
-        // Se outra instância pegou o registro 10, esta query vai pular pro 11 automaticamente.
-        var messageOpt = outboxRepository.findNextMessageToProcess();
-
-        // Se a mensagem já foi apagada por outro processo concorrente, apenas ignoramos
-        if (messageOpt.isEmpty()) {
-            return false;
-        }
-
-        Outbox message = messageOpt.get();
+    public OutboxStepResult processNextStep() {
+        LocalDateTime agora = LocalDateTime.now(clock);
+        AtomicReference<OutboxAttemptSnapshot> attemptRef = new AtomicReference<>();
 
         try {
-            // 1. Recupera classe e payload
-            Class<?> clazz = Class.forName(message.getEventType());
-            Object payload = objectMapper.readValue(message.getPayload(), clazz);
+            boolean delivered = deliveryStep.deliverNext(agora, attemptRef);
+            if (delivered) {
+                OutboxAttemptSnapshot completed = attemptRef.get();
+                if (completed != null && completed.replayCount() > 0) {
+                    outboxMetrics.recordReplayCompleted();
+                    log.info(
+                            "event=outbox_replay_completed outboxId={} eventType={} version={} replayCount={} messageId={} correlationId={}",
+                            completed.id(),
+                            completed.eventType(),
+                            completed.version(),
+                            completed.replayCount(),
+                            completed.messageId(),
+                            completed.correlationId());
+                }
+                return OutboxStepResult.DELIVERED;
+            }
+            return OutboxStepResult.EMPTY;
+        } catch (OutboxPublishException e) {
+            OutboxAttemptSnapshot snapshot = e.getSnapshot() != null ? e.getSnapshot() : attemptRef.get();
+            log.error(
+                    "Falha ao processar outbox ID {} (exchange={}, routingKey={}, category={}, errorType={}): {}",
+                    snapshot != null ? snapshot.id() : null,
+                    snapshot != null ? snapshot.exchange() : null,
+                    snapshot != null ? snapshot.routingKey() : null,
+                    e.getCategory(),
+                    e.getErrorType(),
+                    e.getMessage());
 
-            // 2. Envia para o RabbitMQ (IO de rede)
-            // Nota: Se o Rabbit cair aqui, a transação do banco faz rollback e a mensagem não é deletada.
-            rabbitTemplate.convertAndSend(
-                    message.getExchange(),
-                    message.getRoutingKey(),
-                    payload
-            );
+            if (snapshot != null && !recordFailureSafely(snapshot, e.getCategory(), e.getErrorType(), e.getMessage())) {
+                return OutboxStepResult.FAILED_PAUSE;
+            }
 
-            // 3. Deleta do Outbox (Confirmação)
-            outboxRepository.delete(message);
+            return (e.getCategory() == OutboxFailureCategory.POISON_PILL
+                    || e.getCategory() == OutboxFailureCategory.ROUTING_OR_REJECTION)
+                    ? OutboxStepResult.FAILED_CONTINUE
+                    : OutboxStepResult.FAILED_PAUSE;
+        } catch (RuntimeException e) {
+            OutboxAttemptSnapshot snapshot = attemptRef.get();
+            log.error(
+                    "Erro inesperado ao processar outbox ID {} (exchange={}, routingKey={}): {}",
+                    snapshot != null ? snapshot.id() : null,
+                    snapshot != null ? snapshot.exchange() : null,
+                    snapshot != null ? snapshot.routingKey() : null,
+                    e.getMessage(),
+                    e);
 
+            if (snapshot != null) {
+                recordFailureSafely(
+                        snapshot,
+                        OutboxFailureCategory.POST_CONFIRM_PERSISTENCE,
+                        "POST_CONFIRM_PERSISTENCE_ERROR",
+                        "Falha de persistência/commit pós-seleção: " + e.getMessage());
+            }
+            return OutboxStepResult.FAILED_PAUSE;
+        }
+    }
+
+    public boolean processNext() {
+        OutboxStepResult result = processNextStep();
+        return result == OutboxStepResult.DELIVERED || result == OutboxStepResult.FAILED_CONTINUE;
+    }
+
+    private boolean recordFailureSafely(
+            OutboxAttemptSnapshot snapshot,
+            OutboxFailureCategory category,
+            String errorType,
+            String errorMessage) {
+        try {
+            failureRecorder.recordFailure(snapshot, category, errorType, errorMessage);
             return true;
-
-        } catch (Exception e) {
-            logger.severe("Erro ao processar outbox ID " + message.getId() + ": " + e.getMessage());
-            throw new RuntimeException(e);
+        } catch (RuntimeException recEx) {
+            log.error(
+                    "Falha ao registrar diagnóstico na outbox ID {} após rollback: {}",
+                    snapshot.id(), recEx.getMessage(), recEx);
+            return false;
         }
     }
 }

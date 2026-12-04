@@ -5,6 +5,7 @@
  */
 package auth.security.filter;
 
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -15,7 +16,10 @@ import jakarta.servlet.http.HttpServletResponse;
 import org.jspecify.annotations.NonNull;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpMethod;
 import org.springframework.http.ResponseCookie;
+import org.springframework.security.web.util.matcher.AntPathRequestMatcher;
+import org.springframework.security.web.util.matcher.RequestMatcher;
 import org.springframework.stereotype.Component;
 import org.springframework.web.filter.OncePerRequestFilter;
 import org.springframework.web.util.ContentCachingResponseWrapper;
@@ -27,6 +31,12 @@ import java.time.Duration;
 @Component
 public class RefreshTokenCookieFilter extends OncePerRequestFilter {
 
+    private static final RequestMatcher TOKEN_ENDPOINT = AntPathRequestMatcher.antMatcher(HttpMethod.POST, "/oauth2/token");
+
+    private static final ObjectMapper MAPPER = new ObjectMapper()
+            .enable(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
+            .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
+
     @Value("${auth.cookie.secure}")
     private boolean isCookieSecure;
 
@@ -37,7 +47,7 @@ public class RefreshTokenCookieFilter extends OncePerRequestFilter {
     protected void doFilterInternal(HttpServletRequest request, @NonNull HttpServletResponse response, @NonNull FilterChain filterChain)
             throws ServletException, IOException {
 
-        if (!request.getRequestURI().endsWith("/oauth2/token")) {
+        if (!TOKEN_ENDPOINT.matches(request)) {
             filterChain.doFilter(request, response);
             return;
         }
@@ -52,34 +62,47 @@ public class RefreshTokenCookieFilter extends OncePerRequestFilter {
             String body = new String(responseWrapper.getContentAsByteArray(), StandardCharsets.UTF_8);
 
             try {
-                ObjectMapper mapper = new ObjectMapper();
-                JsonNode json = mapper.readTree(body);
+                ObjectNode json = MAPPER.readValue(body, ObjectNode.class);
 
-                if (json.has("refresh_token")) {
-                    String refreshToken = json.get("refresh_token").asText();
+                JsonNode token = json.get("refresh_token");
+                if (token != null) {
+                    if (!token.isTextual() || token.textValue().isBlank()) {
+                        throw new IllegalArgumentException("Formato de refresh token inválido");
+                    }
+                    String refreshToken = token.textValue();
 
                     ResponseCookie cookie = ResponseCookie.from("refresh_token", refreshToken)
                             .httpOnly(true)
                             .secure(isCookieSecure)
                             .sameSite(cookieSameSite)
-                            .path("/oauth2/token")
+                            .path("/oauth2")
                             .maxAge(Duration.ofDays(1))
                             .build();
 
-                    response.addHeader(HttpHeaders.SET_COOKIE, cookie.toString());
+                    ResponseCookie legacyCookie = ResponseCookie.from("refresh_token", "")
+                            .httpOnly(true)
+                            .secure(isCookieSecure)
+                            .sameSite(cookieSameSite)
+                            .path("/oauth2/token")
+                            .maxAge(0)
+                            .build();
 
-                    ((ObjectNode) json).remove("refresh_token");
-
-                    byte[] newBody = mapper.writeValueAsBytes(json);
+                    json.remove("refresh_token");
+                    byte[] newBody = MAPPER.writeValueAsBytes(json);
 
                     responseWrapper.resetBuffer();
                     response.setCharacterEncoding("UTF-8");
                     response.setContentType("application/json");
                     responseWrapper.getOutputStream().write(newBody);
+                    response.addHeader(HttpHeaders.SET_COOKIE, cookie.toString());
+                    response.addHeader(HttpHeaders.SET_COOKIE, legacyCookie.toString());
                 }
             } catch (Exception e) {
-                // Em caso de erro de parse, mantém o body original (segurança por falha)
-
+                responseWrapper.resetBuffer();
+                logger.error("Falha ao processar a resposta OAuth2 (" + e.getClass().getSimpleName() + ")");
+                responseWrapper.setStatus(HttpServletResponse.SC_INTERNAL_SERVER_ERROR);
+                responseWrapper.setContentType("application/json");
+                responseWrapper.getOutputStream().write("{\"error\":\"server_error\"}".getBytes(StandardCharsets.UTF_8));
             }
         }
         responseWrapper.copyBodyToResponse();

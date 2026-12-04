@@ -14,6 +14,7 @@ import inv.inventory.infrastructure.persistence.ProdutoRepository;
 import jakarta.persistence.EntityManagerFactory;
 import org.hibernate.SessionFactory;
 import org.hibernate.stat.Statistics;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.amqp.rabbit.connection.ConnectionFactory;
@@ -22,6 +23,9 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.authority.SimpleGrantedAuthority;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.security.oauth2.jwt.JwtDecoder;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
@@ -39,7 +43,7 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
 @Testcontainers
-@SpringBootTest(classes = InvServiceApplication.class, properties = "spring.jpa.open-in-view=false")
+@SpringBootTest(classes = InvServiceApplication.class, properties = {"spring.jpa.open-in-view=false", "inv.scheduling.enabled=false"})
 @org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc(addFilters = false)
 class InventarioHttpIT {
 
@@ -89,9 +93,17 @@ class InventarioHttpIT {
 
     @BeforeEach
     void setUp() {
+        SecurityContextHolder.getContext().setAuthentication(
+                new UsernamePasswordAuthenticationToken("admin", "pass", List.of(new SimpleGrantedAuthority("ROLE_ADMIN")))
+        );
         jdbcTemplate.update("DELETE FROM itens_venda");
         jdbcTemplate.update("DELETE FROM movimentacoes_estoque");
         produtoRepository.deleteAll();
+    }
+
+    @AfterEach
+    void tearDown() {
+        SecurityContextHolder.clearContext();
     }
 
     @Test
@@ -170,6 +182,29 @@ class InventarioHttpIT {
         esperarOrdemIds("tipo,desc", List.of(id1, id3, id2, id4));
         esperarOrdemIds("quantidade,asc", List.of(id3, id1, id2, id4));
         esperarOrdemIds("quantidade,desc", List.of(id4, id2, id1, id3));
+    }
+
+    @Test
+    void trataCuringasComoTextoELimitaAmbosOsFiltros() throws Exception {
+        Produto literal = salvarProdutoPadrao();
+        literal.setNome("Ração 100%_\\teste");
+        produtoRepository.saveAndFlush(literal);
+        Produto outro = new Produto();
+        outro.setNome("Ração comum");
+        outro.setUnidadeMedida(UnidadeMedida.UN);
+        outro.setPrecoVenda(BigDecimal.ONE);
+        outro.setEstoqueDisponivel(BigDecimal.TEN);
+        produtoRepository.saveAndFlush(outro);
+
+        for (String filtro : List.of("nome", "busca")) {
+            for (String termo : List.of("%", "_", "\\", "%_\\")) {
+                mvc.perform(get("/produtos").param(filtro, termo))
+                        .andExpect(status().isOk())
+                        .andExpect(jsonPath("$.totalElements").value(1))
+                        .andExpect(jsonPath("$.content[0].id").value(literal.getId()));
+            }
+            mvc.perform(get("/produtos").param(filtro, "x".repeat(101))).andExpect(status().isBadRequest());
+        }
     }
 
     private Produto salvarProdutoPadrao() {

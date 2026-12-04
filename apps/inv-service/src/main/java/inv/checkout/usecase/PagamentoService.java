@@ -45,6 +45,13 @@ public class PagamentoService {
                                        BigDecimal valor,
                                        UUID uuidReferencia) {
 
+        if (metodo == null) {
+            throw new BusinessException("Método de pagamento é obrigatório.");
+        }
+        if (uuidReferencia == null) {
+            throw new BusinessException("UUID de referência é obrigatório.");
+        }
+
         if (valor == null
                 || valor.signum() <= 0
                 || valor.compareTo(VALOR_MAXIMO_INTENCAO) > 0
@@ -69,9 +76,21 @@ public class PagamentoService {
             return validarIntencaoExistente(pagamentoExistentePosLock.get(), vendaId, metodo, valor);
         }
 
-        // 4. Validação do status da venda
+        // 4. Validação do status da venda e do saldo devedor para métodos eletrônicos
         if (!venda.getStatus().aceitaPagamento()) {
             throw new ConflictException("A venda não aceita pagamentos no status: " + venda.getStatus());
+        }
+
+        if (metodo.isEletronico()) {
+            BigDecimal valorTotal = venda.getValorTotal() != null ? venda.getValorTotal() : BigDecimal.ZERO;
+            BigDecimal valorPago = venda.getValorPago() != null ? venda.getValorPago() : BigDecimal.ZERO;
+            BigDecimal emVoo = Optional.ofNullable(
+                    pagamentoRepository.somarConfirmadosNaoContabilizados(venda.getId())).orElse(BigDecimal.ZERO);
+            BigDecimal saldoDevedor = valorTotal.subtract(valorPago).subtract(emVoo);
+            if (valor.compareTo(saldoDevedor) > 0) {
+                throw new BusinessException(
+                        "Valor da intenção excede o saldo devedor atual da venda (" + saldoDevedor + ").");
+            }
         }
 
         // 5. Inserção atômica idempotente usando o domínio como fonte única dos valores iniciais

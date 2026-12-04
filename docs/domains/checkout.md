@@ -5,7 +5,7 @@ O módulo **Checkout** é responsável pela orquestração do ciclo de vida das 
 As fronteiras modulares do módulo (`@ApplicationModule(allowedDependencies = {"inventory::api", "shared"})`) garantem isolamento estrito:
 * **Dependências de entrada no Inventory:** o Checkout consome exclusivamente a *Published Language* `inv.inventory.api` ([`CatalogoQueryService`](../../apps/inv-service/src/main/java/inv/inventory/api/CatalogoQueryService.java) e [`EstoqueCommandService`](../../apps/inv-service/src/main/java/inv/inventory/api/EstoqueCommandService.java)). O agregado [`ItemVenda`](../../apps/inv-service/src/main/java/inv/checkout/domain/model/ItemVenda.java) armazena apenas a referência escalar `Long produtoId` e snapshots imutáveis de preço e nome, sem `@ManyToOne` cross-context.
 * **Fronteira pública de leitura (`inv.checkout.api`, `@NamedInterface("api")`):** expõe [`VendaQueryService`](../../apps/inv-service/src/main/java/inv/checkout/api/VendaQueryService.java) e `VendaRecenteView`, implementados por `JdbcVendaQueryService` (`package-private`) para leitura read-only do módulo **Dashboard**.
-* **Acesso administrativo:** todos os endpoints de [`VendaController`](../../apps/inv-service/src/main/java/inv/checkout/infrastructure/web/controller/VendaController.java) (`/vendas/**`) exigem `@PreAuthorize("hasRole('ADMIN')")`.
+* **Acesso administrativo:** todos os endpoints de [`VendaController`](../../apps/inv-service/src/main/java/inv/checkout/infrastructure/web/controller/VendaController.java) (`/vendas/**`) e os endpoints operacionais de [`PagamentoController`](../../apps/inv-service/src/main/java/inv/checkout/infrastructure/web/controller/PagamentoController.java) (`POST /pagamentos/intencao/{vendaId}` e `GET /pagamentos/{id}/status`) exigem `@PreAuthorize("hasRole('ADMIN')")`. As rotas `/pagamentos/webhook/**` utilizam cadeia dedicada com autenticação HMAC-SHA256.
 
 ---
 
@@ -14,10 +14,10 @@ As fronteiras modulares do módulo (`@ApplicationModule(allowedDependencies = {"
 | Termo | Definição no Domínio |
 | :--- | :--- |
 | **Venda** | Agregado raiz que representa o pedido comercial, contendo o valor total, valores pago e de troco, status, versionamento otimista (`@Version`) e as listas de itens e pagamentos. |
-| **Item de Venda** | Snapshot imutável do produto (preço unitário, quantidade e nome) criado via `ItemVenda.criar(...)` a partir de `ProdutoCheckoutView`, armazenando apenas a referência escalar `Long produtoId`. |
+| **Item de Venda** | Snapshot imutável do produto (preço unitário, quantidade e nome) criado via `ItemVenda.criar(...)` a partir de `ProdutoCheckoutView`, armazenando apenas a referência escalar `Long produtoId`. Impõe validação de unidade de medida (`UnidadeMedidaCheckout`: `UN` rejeita quantidade fracionária; `KG` aceita) e invariante `subtotal > 0`; itens repetidos do mesmo `produtoId` são consolidados antes da abertura em `VendaService.iniciarVenda`. |
 | **Intenção de Pagamento** | Registro prévio de uma tentativa de pagamento associada a um `uuidReferencia` único (`uk_pagamento_uuid`) e método de pagamento (`DINHEIRO`, `PIX`, `CARTAO_CREDITO`, `CARTAO_DEBITO`). |
 | **Pagamento Contabilizado** | Marcação persistida (`pagamentos.contabilizado`, migration `V7`) que indica se o pagamento confirmado já foi somado em `Venda.valorPago` / `Venda.valorTroco`, evitando dupla contabilização e delimitando pagamentos elegíveis a estorno. |
-| **Pagamento Excedente** | Pagamento cuja confirmação chega quando a venda já se encontra `CONCLUIDA` ou `CANCELADA`; é marcado com `excedente = true`, incrementa a métrica `pagamento.excedente.total` e permanece para conciliação manual/reembolso externo (`DEBT-PAY-001`). |
+| **Pagamento Excedente** | Pagamento cuja confirmação (1) chega quando a venda já se encontra `CONCLUIDA` ou `CANCELADA` (pagamento tardio) ou (2) sendo eletrônico (`PIX`, `CARTAO_CREDITO`, `CARTAO_DEBITO`), excede o `saldoRestante` (`valorTotal - valorPago`) de uma venda ainda em `AGUARDANDO_PAGAMENTO`; é marcado com `excedente = true`, incrementa a métrica `pagamento.excedente.total` (sem gerar troco) e permanece para conciliação manual/reembolso externo (`DEBT-PAY-001`). |
 | **Cancelamento em Fase Única** | Transição síncrona atômica `CONCLUIDA -> CANCELADA` em `POST /vendas/{id}/cancelar`, que estorna pagamentos contabilizados, devolve integralmente o estoque (`devolverEstoque`) e grava `VendaEstornadaEvent` no Outbox (`BEFORE_COMMIT`). |
 | **Recibo** | Projeção formatada de uma venda ativa ou aberta (`ReciboResponse`), contendo a lista de itens, subtotais e data/hora de abertura. |
 | **Long Polling (`DeferredResult`)** | Mecanismo de espera reativa assíncrona onde o terminal de PDV aguarda até 30 segundos por uma mudança de estado da venda sem prender threads do servidor. |
@@ -44,7 +44,7 @@ stateDiagram-v2
 ```
 
 > [!NOTE]
-> Em `POST /vendas`, [`VendaService.iniciarVenda`](../../apps/inv-service/src/main/java/inv/checkout/usecase/VendaService.java) cria a venda `ABERTA`, adiciona os itens via `CatalogoQueryService`, reserva o estoque via `EstoqueCommandService.reservar` e já chama `venda.irParaPagamento()`, retornando a venda em `AGUARDANDO_PAGAMENTO`. O valor `CANCELAMENTO_SOLICITADO` permanece no enum `StatusVenda` e em `StatusVenda.FATURADAS` (compatibilidade com o índice parcial `idx_vendas_concluidas` da `V5`), sem transição ativa no cancelamento em fase única.
+> Em `POST /vendas`, [`VendaRequest`](../../apps/inv-service/src/main/java/inv/checkout/infrastructure/web/dto/VendaRequest.java) aceita entre `1` e `100` itens não nulos (`@Size(min = 1, max = 100)`), e [`ItemVendaRequest`](../../apps/inv-service/src/main/java/inv/checkout/infrastructure/web/dto/ItemVendaRequest.java) exige quantidade `@Positive` com `@Digits(integer = 7, fraction = 3)`. [`VendaService.iniciarVenda`](../../apps/inv-service/src/main/java/inv/checkout/usecase/VendaService.java) valida os itens antes da consulta ao catálogo, consolida quantidades repetidas por `produtoId`, repassa `UnidadeMedidaCheckout` do `ProdutoCheckoutView` para `Venda.adicionarItem` / `ItemVenda.criar` (rejeitando frações para `UN` e `subtotal <= 0`), reserva o estoque via `EstoqueCommandService.reservar` e já chama `venda.irParaPagamento()`, retornando a venda em `AGUARDANDO_PAGAMENTO`. O valor `CANCELAMENTO_SOLICITADO` permanece no enum `StatusVenda` e em `StatusVenda.FATURADAS` (compatibilidade com o índice parcial `idx_vendas_concluidas` da `V5`), sem transição ativa no cancelamento em fase única.
 
 ### B. Ciclo de Vida do Pagamento (`StatusPagamento`)
 
@@ -97,7 +97,7 @@ sequenceDiagram
     PDV->>VendaCtrl: "GET /vendas/{id}/status?wait=true&sinceVersion=1"
     Note over VendaCtrl,Registry: Thread HTTP liberada. Conexão estacionada no VendaStatusRegistry (30s)
 
-    GatewayExt->>PagtoCtrl: "POST /pagamentos/webhook/confirmar/{pagamentoId} (valor_recebido, nsu)"
+    GatewayExt->>PagtoCtrl: "POST /pagamentos/webhook/confirmar/{pagamentoId} (HMAC-SHA256, valor_recebido, nsu)"
     PagtoCtrl->>PagtoSvc: confirmarPagamentoWebhook()
     Note over PagtoSvc: "pagamentoRepository.findByIdWithLock + Pagamento.confirmar() -> boolean"
     PagtoSvc->>Outbox: "PagamentoConfirmadoEvent via PagamentoListener (BEFORE_COMMIT)"
@@ -106,9 +106,9 @@ sequenceDiagram
     Note over Handler: "Lock pessimista em vendas (findByIdWithLock, R15)"
     alt "Pagamento já contabilizado, excedente ou ESTORNADO"
         Handler-->>RabbitMQ: "ACK idempotente (no-op)"
-    else "Venda já CONCLUIDA ou CANCELADA (pagamento tardio)"
+    else "Venda já CONCLUIDA/CANCELADA ou eletrônico > saldoRestante"
         Handler->>Handler: "marcarComoExcedenteParaEstorno() + métrica pagamento.excedente.total"
-        Handler-->>RabbitMQ: "ACK sem reabrir venda"
+        Handler-->>RabbitMQ: "ACK sem reabrir venda nem gerar troco"
     else "Venda aceita pagamento (AGUARDANDO_PAGAMENTO)"
         Handler->>Handler: "venda.registrarPagamentoConfirmado() -> contabilizado = true"
         Handler->>EstoqueAPI: "confirmarBaixa(ComandoEstoqueVenda) [MANDATORY, produtoId ASC]"
@@ -138,7 +138,14 @@ Os webhooks de liquidação externa comunicam-se diretamente com o [`PagamentoCo
 
 * **Endpoint Principal:** `POST /pagamentos/webhook/confirmar/{pagamentoId}`
 * **Endpoint de Falha:** `POST /pagamentos/webhook/falhar/{pagamentoId}`
-* **Precedência e Isenção no API Gateway:** A rota dedicada `inv-webhook` (`order: 1`) intercepta o padrão `/pagamentos/webhook/**` antes da rota corporativa geral de estoque (`order: 2`). Esta rota é **isenta de `RequestRateLimiter`**, garantindo que notificações legítimas e rajadas de confirmação emitidas pelas adquirentes não sofram descarte (HTTP 429).
+* **Autenticação HMAC-SHA256 e Anti-Replay ([`WebhookSecurityConfig`](../../apps/inv-service/src/main/java/inv/checkout/infrastructure/web/WebhookSecurityConfig.java) / [`WebhookHmacFilter`](../../apps/inv-service/src/main/java/inv/checkout/infrastructure/web/WebhookHmacFilter.java)):**
+  - Cadeia de segurança dedicada `@Order(1)` para `/pagamentos/webhook/**` (sessão `STATELESS`, CSRF desabilitado).
+  - **Cabeçalhos obrigatórios únicos** (ausência ou duplicidade do cabeçalho resulta em HTTP `401`):
+    - `X-Webhook-Timestamp`: timestamp Unix em segundos (validado contra janela simétrica `pagamento.webhook.max-skew-seconds=${PAGAMENTO_WEBHOOK_MAX_SKEW_SECONDS:300}` protegida contra overflow).
+    - `X-Webhook-Signature`: digest `HMAC-SHA256` em hexadecimal minúsculo de 64 caracteres, aceito **com ou sem** o prefixo `sha256=` (sendo `sha256=<hex>` o formato emitido pelo helper).
+  - **Assinatura canônica:** `HMAC-SHA256(secret, "<timestamp>.<requestURI>.<rawBodyBytes>")` comparada em tempo constante via `MessageDigest.isEqual`.
+  - **Limite de payload e falha fechada:** corpo limitado a `64 KiB` (`65536` bytes; excedentes recebem HTTP `413 Payload Too Large`). Segredo ausente/vazio (`pagamento.webhook.hmac-secret`), janela negativa ou envio exclusivo de JWT sem HMAC resultam em HTTP `401`. Quando válido, autentica o contexto com `ROLE_WEBHOOK`.
+* **Precedência e Isenção no API Gateway:** A rota dedicada `inv-webhook` (`order: 1`) intercepta o padrão `/pagamentos/webhook/**` antes da rota corporativa geral de estoque (`order: 2`). Esta rota é **isenta de `RequestRateLimiter`**, garantindo que notificações legítimas e rajadas de confirmação emitidas pelas adquirentes não sofram descarte (HTTP 429) antes da validação HMAC no `inv-service`.
 * **Contrato de Validação DTO ([`ConfirmarPagamentoWebhookRequest`](../../apps/inv-service/src/main/java/inv/checkout/infrastructure/web/dto/ConfirmarPagamentoWebhookRequest.java)):**
   ```json
   {
@@ -147,8 +154,8 @@ Os webhooks de liquidação externa comunicam-se diretamente com o [`PagamentoCo
   }
   ```
 * **Regras de Integridade do Payload:**
-  - `valor_recebido`: `@NotNull(message = "valor_recebido é obrigatório")`, `@Positive(message = "valor_recebido deve ser positivo")`
-  - `nsu`: `@NotBlank(message = "nsu é obrigatório")`
+  - `valor_recebido`: `@NotNull(message = "valor_recebido é obrigatório")`, `@Positive(message = "valor_recebido deve ser positivo")`, `@Digits(integer = 8, fraction = 2)`
+  - `nsu`: `@NotBlank(message = "nsu é obrigatório")`, `@Size(max = 100)`
 * **Tratamento Semântico de Erro (RFC 7807):**
   Payloads sem corpo, valores negativos, nulos ou strings de NSU vazias/em branco disparam validação do Bean Validation interceptada pelo `GlobalExceptionHandler`, respondendo com **HTTP 400 Bad Request**:
   ```json
@@ -165,29 +172,31 @@ Os webhooks de liquidação externa comunicam-se diretamente com o [`PagamentoCo
   }
   ```
 * **Pipeline Idempotente de Confirmação em 5 Camadas:**
-  1. **Ingresso / Webhook (`PagamentoService.confirmarPagamentoWebhook`):** adquire `pagamentoRepository.findByIdWithLock(pagamentoId)` e invoca `Pagamento.confirmar(valor, nsu)`, que retorna `boolean`; o evento `PagamentoConfirmadoEvent` só é gravado no Outbox ([`PagamentoListener`](../../apps/inv-service/src/main/java/inv/checkout/infrastructure/messaging/PagamentoListener.java), `BEFORE_COMMIT`) quando ocorre transição real para `CONFIRMADO`.
-  2. **Lock Pessimista e Decisão Pós-Lock (`VendaEventHandler`):** consome `pdv.venda.pagamento.confirmado.queue` sob `vendaRepository.findByIdWithLock(vendaId)` (imposto pela regra `R15`). Pagamentos já `contabilizado`, `excedente` ou `ESTORNADO` recebem ACK idempotente imediato; pagamentos tardios/órfãos recebidos após `CONCLUIDA` ou `CANCELADA` são marcados com `excedente = true`, incrementam o contador `pagamento.excedente.total` e retornam ACK sem reabrir a venda. Falhas não-retentáveis (`JsonProcessingException`, `BusinessException`) lançam `AmqpRejectAndDontRequeueException`, roteando para `pdv.venda.pagamento.confirmado.queue.dlq`.
+  1. **Ingresso / Webhook (`PagamentoService.confirmarPagamentoWebhook`):** adquire `pagamentoRepository.findByIdWithLock(pagamentoId)` e invoca `Pagamento.confirmar(valor, nsu)`, que exige `valorRecebido > 0` e, para meios eletrônicos (`MetodoPagamento.isEletronico()`: `PIX`, `CARTAO_CREDITO`, `CARTAO_DEBITO`), exige `valorRecebido.compareTo(valorEsperado) == 0` (apenas `DINHEIRO` admite valor divergente para troco). Na transição efetiva para `CONFIRMADO`, o [`PagamentoListener`](../../apps/inv-service/src/main/java/inv/checkout/infrastructure/messaging/PagamentoListener.java) grava `PagamentoConfirmadoEvent(vendaId, pagamentoId)` na Outbox em `BEFORE_COMMIT`, para publicação em `pdv.exchange` com a routing key `venda.pagamento.confirmado`.
+  2. **Consumo e Decisão Pós-Lock (`VendaEventHandler`):** consome `pdv.venda.pagamento.confirmado.queue` pelo método `handlePagamentoConfirmado(Message)`, desserializando `message.getBody()` em JSON UTF-8 sem `__TypeId__`. Exige `vendaId` e `pagamentoId`, bloqueia a venda com `findByIdWithLock(vendaId)` antes de ler o pagamento e valida o vínculo entre ambos. Pagamentos já `contabilizado`, `excedente` ou `ESTORNADO` retornam sem nova alteração. Para confirmações tardias em vendas `CONCLUIDA` ou `CANCELADA` — ou pagamentos eletrônicos (`isEletronico()`, incluindo `PIX`) confirmados em paralelo que excedam o `saldoRestante` (`valorTotal - valorPago`) em venda ainda `AGUARDANDO_PAGAMENTO` —, marca `excedente = true` e incrementa `pagamento.excedente.total` sem reabrir a venda nem gerar troco. Erros de leitura ou validação tratados como não retentáveis lançam `AmqpRejectAndDontRequeueException`, com destino à DLQ `pdv.venda.pagamento.confirmado.queue.dlq`.
   3. **Deduplicação JPA-Safe em `Venda`:** `Venda.registrarPagamentoConfirmado` verifica igualdade semântica por `uuidReferencia` e `Pagamento.class.hashCode()`, impedindo acúmulo duplicado na coleção `@OneToMany`.
   4. **Flag `pagamentos.contabilizado` (`V7`):** registra na tabela `pagamentos` se o valor já integrou `Venda.valorPago` / `Venda.valorTroco`, protegendo contra dupla soma e restringindo futuros estornos a pagamentos regularmente contabilizados.
-  5. **Absorção Atômica no Ledger (`VendaPagaEventListener`):** calcula o valor líquido retido (`valorRecebido - trocoDestePagamento`) e persiste no Ledger do Finance via `INSERT ... ON CONFLICT (referencia) DO NOTHING RETURNING id`, eliminando `UnexpectedRollbackException` em reentregas.
+  5. **Absorção Atômica no Ledger (`VendaPagaEventListener`):** recebe o valor líquido retido calculado por `VendaEventHandler` (`valorRecebido - trocoDestePagamento`, com piso zero) e persiste no Ledger do Finance via `INSERT ... ON CONFLICT (referencia) DO NOTHING RETURNING id`, eliminando `UnexpectedRollbackException` em reentregas.
+
+A regra ArchUnit `R15` compara por número de linha o `findByIdWithLock` com a primeira escrita reconhecida no mesmo método, incluindo mutações no agregado e escritas diretas no repositório. A heurística desconsidera os mutadores de criação reconhecidos quando o método instancia uma `Venda` e exclui chamadas da família `save` quando há essa instanciação ou acesso a outro repositório. `ArquiteturaR15Test` importa fixtures com `ClassFileImporter` e cobre a inversão pré-lock, inclusive a sequência `saveAndFlush` → lock → mutação. A [ADR-0012](../adr/0012-idempotent-payment-pipeline-and-single-phase-sale-reversal.md#8-adendo-novembro2026--debt-arch-005-detecção-de-escrita-pré-lock-pela-r15) detalha os limites dessa análise.
 
 ---
 
 ## 6. Contrato de Criação de Intenção de Pagamento e Idempotência
 
-O registro de intenções de pagamento ocorre via `POST /pagamentos/intencao/{vendaId}` no [`PagamentoController`](../../apps/inv-service/src/main/java/inv/checkout/infrastructure/web/controller/PagamentoController.java), orquestrado pelo [`PagamentoService`](../../apps/inv-service/src/main/java/inv/checkout/usecase/PagamentoService.java) e [`PagamentoRepository`](../../apps/inv-service/src/main/java/inv/checkout/infrastructure/persistence/PagamentoRepository.java).
+O registro de intenções (`POST /pagamentos/intencao/{vendaId}`) e a consulta de status (`GET /pagamentos/{id}/status`) no [`PagamentoController`](../../apps/inv-service/src/main/java/inv/checkout/infrastructure/web/controller/PagamentoController.java) exigem `@PreAuthorize("hasRole('ADMIN')")` e são orquestrados pelo [`PagamentoService`](../../apps/inv-service/src/main/java/inv/checkout/usecase/PagamentoService.java) e [`PagamentoRepository`](../../apps/inv-service/src/main/java/inv/checkout/infrastructure/persistence/PagamentoRepository.java).
 
 * **Validação Decimal Sem Arredondamento (`CriarIntencaoPagamentoRequest` e Service):**
   - Campos obrigatórios (`@NotNull`): `uuidReferencia` (`UUID`), `metodo` (`MetodoPagamento`), `valor` (`BigDecimal`).
   - Regras numéricas no DTO: `@Positive` e `@Digits(integer = 8, fraction = 2)` alinhadas à coluna `valor_esperado NUMERIC(10, 2)`.
   - Normalização sem arredondamento: o construtor compacto de [`CriarIntencaoPagamentoRequest`](../../apps/inv-service/src/main/java/inv/checkout/infrastructure/web/dto/CriarIntencaoPagamentoRequest.java) remove zeros à direita com `stripTrailingZeros()` (ajustando escalas negativas via `setScale(0)`), aceitando representações equivalentes como `10.000`, `10.00` e `100` e rejeitando com **HTTP 400** valores com mais de 2 casas decimais significativas (ex.: `10.005`) para evitar arredondamentos silenciosos no banco e falsos conflitos em retries.
-  - Defesa em profundidade no `PagamentoService`: rejeita com `BusinessException` (`400`) quando `valor == null`, `valor.signum() <= 0`, `valor > 99999999.99` ou `valor.stripTrailingZeros().scale() > 2`.
+  - Defesa em profundidade no `PagamentoService`: rejeita com `BusinessException` (`400`) quando `metodo == null`, `uuidReferencia == null`, `valor == null`, `valor.signum() <= 0`, `valor > 99999999.99` ou `valor.stripTrailingZeros().scale() > 2`.
 
 * **Protocolo de Idempotência em 6 Etapas (`criarIntencaoPagamento`):**
   1. **Consulta rápida:** busca `findByUuidReferencia(uuidReferencia)`. Se existir, valida igualdade de `vendaId`, `metodo` e `valorEsperado.compareTo(valor) == 0`; se coincidir, retorna o `pagamentoId` (`200`), mesmo que a venda já esteja `CONCLUIDA` ou `CANCELADA`; se divergir, lança `ConflictException` (`409`).
   2. **Lock pessimista na venda:** executa `VendaRepository.findByIdWithLock(vendaId)` (`SELECT ... FOR UPDATE`), lançando `ResourceNotFoundException` (`404`) caso a venda não exista e serializando com conclusão, expiração e cancelamento (alinhado à hierarquia global `vendas -> produtos`).
   3. **Reconsulta pós-lock:** executa novamente `findByUuidReferencia(uuidReferencia)` antes de validar o status da venda, preservando retries legítimos de transações concorrentes mesmo que a venda tenha mudado para `CONCLUIDA` ou `CANCELADA` durante a espera pelo lock (ou lançando `409` se o payload divergir).
-  4. **Validação de status da venda:** verifica `venda.getStatus().aceitaPagamento()`; caso contrário, lança `ConflictException` (`409`).
+  4. **Validação de status da venda e saldo devedor:** verifica `venda.getStatus().aceitaPagamento()` (caso contrário, lança `ConflictException` `409`). Para métodos eletrônicos (`metodo.isEletronico()`: `PIX`, `CARTAO_CREDITO`, `CARTAO_DEBITO`), calcula `saldoDevedor = valorTotal - valorPago - somarConfirmadosNaoContabilizados(vendaId)` (considerando pagamentos confirmados ainda não contabilizados em voo) e rejeita com `BusinessException` (`400`) se `valor > saldoDevedor`.
   5. **Inserção atômica com fonte única do domínio:** instancia `Pagamento` (aplicando `processar()` quando `metodo.isExigeProcessamento()` for `true`) e persiste via query nativa `inserirIntencaoIdempotente` (`INSERT INTO pagamentos (...) VALUES (...) ON CONFLICT (uuid_referencia) DO NOTHING RETURNING id`). Se retornar o ID gerado, devolve-o (`200`).
   6. **Fallback em conflito concorrente:** se o `Optional<Long>` retornar vazio em razão da constraint única `uk_pagamento_uuid` (ex.: concorrência entre vendas distintas com o mesmo UUID), consulta `findByUuidReferencia(uuidReferencia)` novamente e aplica a comparação compartilhada (`200` se igual; `ConflictException` `409` revertendo a transação se divergente, sem sobrescrever o registro existente).
 
@@ -203,6 +212,8 @@ O registro de intenções de pagamento ocorre via `POST /pagamentos/intencao/{ve
 O cancelamento pós-faturamento ocorre em **fase única síncrona** via `POST /vendas/{id}/cancelar`, protegido em [`VendaController`](../../apps/inv-service/src/main/java/inv/checkout/infrastructure/web/controller/VendaController.java) por `@PreAuthorize("hasRole('ADMIN')")` e governado pela feature flag `features.cancelamento-venda-concluida.enabled` (`FEATURES_CANCELAMENTO_VENDA_CONCLUIDA_ENABLED`, default `false`).
 
 ### Fluxo Atômico (`VendaService.cancelarVendaConcluida`)
+
+Sob o lock da venda, o serviço só cancela uma venda `CONCLUIDA` e só estorna pagamentos confirmados que foram contabilizados e que não estão marcados como excedentes. `VendaEstornadaOutboxListener` grava `VendaEstornadaEvent(vendaId, uuidReferenciaEstorno, valorEstorno)` em `BEFORE_COMMIT`, para publicação em `pdv.exchange` com a routing key `venda.estornada`. O [Finance](finance.md#b-fluxo-de-estorno-contábil-assíncrono-vendaestornadaevent-via-outbox--amqp) consome o evento e deduplica o lançamento pela referência.
 
 ```mermaid
 sequenceDiagram

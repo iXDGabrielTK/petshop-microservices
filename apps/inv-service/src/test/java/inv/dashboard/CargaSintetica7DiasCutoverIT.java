@@ -38,9 +38,11 @@ import inv.inventory.domain.model.Produto;
 import inv.inventory.domain.model.UnidadeMedida;
 import inv.inventory.infrastructure.persistence.ProdutoRepository;
 import inv.shared.domain.MetodoPagamento;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.springframework.amqp.core.Message;
 import org.springframework.amqp.rabbit.connection.ConnectionFactory;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -51,6 +53,9 @@ import org.springframework.cache.CacheManager;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.authority.SimpleGrantedAuthority;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.security.oauth2.jwt.JwtDecoder;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
@@ -64,12 +69,14 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.utility.DockerImageName;
 
 import java.math.BigDecimal;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -94,7 +101,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  * - Endpoint HTTP /dashboard/stats (Caffeine cache ativo, p95 < 100ms, 0% 5xx).
  */
 @Testcontainers
-@SpringBootTest(classes = InvServiceApplication.class)
+@SpringBootTest(classes = InvServiceApplication.class, properties = "inv.scheduling.enabled=false")
 @AutoConfigureMockMvc(addFilters = false)
 class CargaSintetica7DiasCutoverIT {
 
@@ -187,6 +194,9 @@ class CargaSintetica7DiasCutoverIT {
 
     @BeforeEach
     void setUp() {
+        SecurityContextHolder.getContext().setAuthentication(
+                new UsernamePasswordAuthenticationToken("admin", "pass", List.of(new SimpleGrantedAuthority("ROLE_ADMIN")))
+        );
         jdbcTemplate.update("DELETE FROM itens_venda");
         jdbcTemplate.update("DELETE FROM pagamentos");
         jdbcTemplate.update("DELETE FROM movimentacoes_estoque");
@@ -203,12 +213,20 @@ class CargaSintetica7DiasCutoverIT {
         vendaRepository.deleteAll();
         produtoRepository.deleteAll();
 
-        redisTemplate.delete(TelemetriaKeys.ATIVIDADE_ZSET);
+        Set<String> bucketKeys = redisTemplate.keys(TelemetriaKeys.ATIVIDADE_BUCKET_PREFIX + "*");
+        if (bucketKeys != null && !bucketKeys.isEmpty()) {
+            redisTemplate.delete(bucketKeys);
+        }
 
         Cache cache = cacheManager.getCache(DashboardCacheConfig.CACHE_NAME);
         if (cache != null) {
             cache.clear();
         }
+    }
+
+    @AfterEach
+    void tearDown() {
+        SecurityContextHolder.clearContext();
     }
 
     @Test
@@ -272,9 +290,9 @@ class CargaSintetica7DiasCutoverIT {
         pag4.confirmar(new BigDecimal("100.00"), "NSU-CASH-TROCO");
         pag4 = pagamentoRepository.save(pag4);
 
-        vendaEventHandler.handlePagamentoConfirmado(objectMapper.writeValueAsString(
+        vendaEventHandler.handlePagamentoConfirmado(new Message(objectMapper.writeValueAsString(
                 new PagamentoConfirmadoEvent(v4.getId(), pag4.getId())
-        ));
+        ).getBytes(java.nio.charset.StandardCharsets.UTF_8)));
         atualizarHorarioVenda(v4.getId(), d3.atTime(11, 20));
         // Ajusta data do lançamento gerado pelo listener para d3
         jdbcTemplate.update("UPDATE lancamentos_financeiros SET data_hora = ? WHERE venda_id = ?",
@@ -326,11 +344,11 @@ class CargaSintetica7DiasCutoverIT {
         criarLancamentoLedger(vHoje2.getId(), TipoLancamento.CREDITO, new BigDecimal("30.00"), d7.atTime(11, 15));
 
         // Telemetria no Redis: 5 acessos na última hora, 1 antigo
-        long agoraMillis = Instant.now().toEpochMilli();
+        Instant agora = Instant.now();
         for (int i = 1; i <= 5; i++) {
-            redisTemplate.opsForZSet().add(TelemetriaKeys.ATIVIDADE_ZSET, "user-session-" + i, agoraMillis - (i * 60_000));
+            redisTemplate.opsForValue().increment(TelemetriaKeys.atividadeBucketKey(agora.minus(Duration.ofMinutes(i))));
         }
-        redisTemplate.opsForZSet().add(TelemetriaKeys.ATIVIDADE_ZSET, "user-session-old", agoraMillis - (2 * 3600_000));
+        redisTemplate.opsForValue().increment(TelemetriaKeys.atividadeBucketKey(agora.minus(Duration.ofHours(2))));
 
         // =========================================================================
         // ETAPA DE PROCESSAMENTO: CATCH-UP / BACKFILL DE TODA A CARGA

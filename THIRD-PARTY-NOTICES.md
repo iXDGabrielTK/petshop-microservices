@@ -115,7 +115,7 @@ sources JARs por versão. Os termos LGPL integrais constam do anexo.
 ## Runtime e sistema operacional
 
 As imagens usam a família `eclipse-temurin:21-jre-alpine` (`linux/amd64`, digest
-fixado em cada Dockerfile: `sha256:ac05c3c42b7c2f1a52c9bd52f01041fa1958231b15ebeae7420429cbc5baf474`).
+fixado em cada Dockerfile: `sha256:5d7689f47d670aca766b9503a70bccc2d73b4eb9221ae8f714ae958313c4ce70`).
 O OpenJDK é distribuído sob `GPL-2.0-only WITH Classpath-exception-2.0`; os
 avisos específicos de módulos estão em `/opt/java/openjdk/legal/` dentro da imagem.
 Os 73 pacotes instalados do Alpine Linux (como `musl`, `busybox`, `libcrypto3`,

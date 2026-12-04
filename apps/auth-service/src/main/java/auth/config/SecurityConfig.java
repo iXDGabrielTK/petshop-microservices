@@ -5,7 +5,11 @@
  */
 package auth.config;
 
+import auth.security.ClientIpResolver;
+import auth.security.FrontendOrigin;
+import auth.security.LoginAttemptService;
 import auth.security.filter.CookieRefreshTokenRequestFilter;
+import auth.security.filter.LoginLockoutFilter;
 import auth.security.filter.RefreshTokenCookieFilter;
 import auth.security.handler.CookieClearingLogoutHandler;
 import auth.security.user.UserDetailsImpl;
@@ -18,15 +22,25 @@ import com.nimbusds.jose.jwk.source.ImmutableJWKSet;
 import com.nimbusds.jose.jwk.source.JWKSource;
 import com.nimbusds.jose.proc.SecurityContext;
 import common.security.RsaKeyUtils;
+import jakarta.servlet.FilterChain;
+import jakarta.servlet.ServletException;
+import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
+import jakarta.servlet.http.HttpSession;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.web.servlet.FilterRegistrationBean;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.annotation.Order;
+import org.springframework.core.env.Environment;
+import org.springframework.http.HttpMethod;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.security.authentication.AuthenticationEventPublisher;
+import org.springframework.security.authentication.DefaultAuthenticationEventPublisher;
 import org.springframework.security.config.Customizer;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.annotation.web.configuration.EnableWebSecurity;
@@ -36,30 +50,42 @@ import org.springframework.security.core.GrantedAuthority;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.security.jackson2.SecurityJackson2Modules;
+import org.springframework.security.oauth2.jwt.JwtDecoder;
 import org.springframework.security.oauth2.server.authorization.*;
 import org.springframework.security.oauth2.server.authorization.client.JdbcRegisteredClientRepository;
 import org.springframework.security.oauth2.server.authorization.client.RegisteredClientRepository;
+import org.springframework.security.oauth2.server.authorization.config.annotation.web.configuration.OAuth2AuthorizationServerConfiguration;
 import org.springframework.security.oauth2.server.authorization.config.annotation.web.configurers.OAuth2AuthorizationServerConfigurer;
+import org.springframework.security.oauth2.server.authorization.jackson2.OAuth2AuthorizationServerJackson2Module;
 import org.springframework.security.oauth2.server.authorization.settings.AuthorizationServerSettings;
 import org.springframework.security.oauth2.server.authorization.token.JwtEncodingContext;
 import org.springframework.security.oauth2.server.authorization.token.OAuth2TokenCustomizer;
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.authentication.AuthenticationSuccessHandler;
 import org.springframework.security.web.authentication.LoginUrlAuthenticationEntryPoint;
+import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
+import org.springframework.security.web.authentication.WebAuthenticationDetails;
+import org.springframework.security.web.authentication.logout.LogoutFilter;
 import org.springframework.security.web.context.SecurityContextHolderFilter;
 import org.springframework.security.web.csrf.CookieCsrfTokenRepository;
 import org.springframework.security.web.savedrequest.HttpSessionRequestCache;
 import org.springframework.security.web.savedrequest.RequestCache;
 import org.springframework.security.web.savedrequest.SavedRequest;
+import org.springframework.security.web.util.matcher.AntPathRequestMatcher;
 import org.springframework.security.web.util.matcher.MediaTypeRequestMatcher;
+import org.springframework.security.web.util.matcher.OrRequestMatcher;
+import org.springframework.security.web.util.matcher.RequestMatcher;
 import org.springframework.web.cors.CorsConfiguration;
 import org.springframework.web.cors.CorsConfigurationSource;
 import org.springframework.web.cors.UrlBasedCorsConfigurationSource;
+import org.springframework.web.filter.OncePerRequestFilter;
 
+import java.io.IOException;
 import java.security.KeyPair;
 import java.security.interfaces.RSAPrivateKey;
 import java.security.interfaces.RSAPublicKey;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
@@ -90,12 +116,25 @@ public class SecurityConfig {
     private final CookieRefreshTokenRequestFilter cookieRefreshTokenRequestFilter;
     private final RefreshTokenCookieFilter refreshTokenCookieFilter;
     private final CookieClearingLogoutHandler cookieClearingLogoutHandler;
+    private final LoginAttemptService loginAttemptService;
+    private final ClientIpResolver clientIpResolver;
     private static final Logger log = LoggerFactory.getLogger(SecurityConfig.class);
+    private static final RequestMatcher LOGOUT_REQUEST_MATCHER = new OrRequestMatcher(
+            AntPathRequestMatcher.antMatcher(HttpMethod.POST, "/logout"),
+            AntPathRequestMatcher.antMatcher(HttpMethod.POST, "/oauth2/logout")
+    );
 
-    public SecurityConfig(CookieRefreshTokenRequestFilter cookieRefreshTokenRequestFilter, RefreshTokenCookieFilter refreshTokenCookieFilter, CookieClearingLogoutHandler cookieClearingLogoutHandler) {
+    public SecurityConfig(
+            CookieRefreshTokenRequestFilter cookieRefreshTokenRequestFilter,
+            RefreshTokenCookieFilter refreshTokenCookieFilter,
+            CookieClearingLogoutHandler cookieClearingLogoutHandler,
+            LoginAttemptService loginAttemptService,
+            ClientIpResolver clientIpResolver) {
         this.cookieRefreshTokenRequestFilter = cookieRefreshTokenRequestFilter;
         this.refreshTokenCookieFilter = refreshTokenCookieFilter;
         this.cookieClearingLogoutHandler = cookieClearingLogoutHandler;
+        this.loginAttemptService = loginAttemptService;
+        this.clientIpResolver = clientIpResolver;
     }
 
     @Bean
@@ -151,11 +190,12 @@ public class SecurityConfig {
                                 "/usuarios/register",
                                 "/usuarios/forgot-password",
                                 "/usuarios/reset-password",
-                                "/oauth2/**",
                                 "/api/**",
-                                "/actuator/**",
-                                "/logout"
+                                "/actuator/**"
                         )
+                        // Endpoints de logout são acionados pela SPA cross-origin via fetch sem leitura do cookie CSRF;
+                        // a proteção contra CSRF é feita por validação estrita de Origin/Referer antes do LogoutFilter.
+                        .ignoringRequestMatchers(LOGOUT_REQUEST_MATCHER)
                 )
 
                 .authorizeHttpRequests((authorize) -> authorize
@@ -165,24 +205,86 @@ public class SecurityConfig {
                         ).permitAll()
                         .requestMatchers("/actuator/**", "/swagger-ui/**", "/v3/api-docs/**", "/swagger-ui.html").permitAll()
                         .requestMatchers("/usuarios/register", "/usuarios/forgot-password", "/usuarios/reset-password", "/error").permitAll()
-                        .requestMatchers("/logout").permitAll()
+                        .requestMatchers(LOGOUT_REQUEST_MATCHER).permitAll()
                         .anyRequest().authenticated()
                 )
+
+                .oauth2ResourceServer(oauth2 -> oauth2.jwt(Customizer.withDefaults()))
+
+                .headers(headers -> headers
+                        .contentSecurityPolicy(csp -> csp
+                                .policyDirectives("default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'")
+                        )
+                )
+
+                .addFilterBefore(new LoginLockoutFilter(loginAttemptService, clientIpResolver), UsernamePasswordAuthenticationFilter.class)
 
                 .formLogin(form -> form
                         .loginPage("/login")
                         .permitAll()
+                        .authenticationDetailsSource(request -> {
+                            HttpSession session = request.getSession(false);
+                            return new WebAuthenticationDetails(
+                                    clientIpResolver.resolve(request),
+                                    session != null ? session.getId() : null
+                            );
+                        })
                         .successHandler(customAuthenticationSuccessHandler())
                 )
 
+                .addFilterBefore(logoutOriginValidationFilter(), LogoutFilter.class)
+
                 .logout(logout -> logout
-                        .logoutUrl("/logout")
+                        .logoutRequestMatcher(LOGOUT_REQUEST_MATCHER)
                         .addLogoutHandler(cookieClearingLogoutHandler)
                         .deleteCookies("JSESSIONID")
                         .logoutSuccessHandler((req, res, auth) -> res.setStatus(HttpServletResponse.SC_OK))
                 );
 
         return http.build();
+    }
+
+    @Bean
+    public FilterRegistrationBean<CookieRefreshTokenRequestFilter> cookieRefreshTokenRequestFilterRegistration(
+            CookieRefreshTokenRequestFilter filter) {
+        FilterRegistrationBean<CookieRefreshTokenRequestFilter> registration = new FilterRegistrationBean<>(filter);
+        registration.setEnabled(false);
+        return registration;
+    }
+
+    @Bean
+    public FilterRegistrationBean<RefreshTokenCookieFilter> refreshTokenCookieFilterRegistration(
+            RefreshTokenCookieFilter filter) {
+        FilterRegistrationBean<RefreshTokenCookieFilter> registration = new FilterRegistrationBean<>(filter);
+        registration.setEnabled(false);
+        return registration;
+    }
+
+    private OncePerRequestFilter logoutOriginValidationFilter() {
+        return new OncePerRequestFilter() {
+            @Override
+            protected void doFilterInternal(
+                    HttpServletRequest request,
+                    HttpServletResponse response,
+                    FilterChain filterChain) throws ServletException, IOException {
+                if (LOGOUT_REQUEST_MATCHER.matches(request)) {
+                    String origin = request.getHeader("Origin");
+                    String referer = request.getHeader("Referer");
+                    String selectedHeader = origin == null ? "Referer" : "Origin";
+                    if (Collections.list(request.getHeaders(selectedHeader)).size() > 1
+                            || !FrontendOrigin.acceptsHeader(frontendBaseUrl, origin, referer)) {
+                        response.sendError(HttpServletResponse.SC_FORBIDDEN, "CSRF: Invalid Origin/Referer");
+                        return;
+                    }
+                }
+                filterChain.doFilter(request, response);
+            }
+        };
+    }
+
+    @Bean
+    public JwtDecoder jwtDecoder(JWKSource<SecurityContext> jwkSource) {
+        return OAuth2AuthorizationServerConfiguration.jwtDecoder(jwkSource);
     }
 
     // --- BEANS ESSENCIAIS ---
@@ -221,9 +323,11 @@ public class SecurityConfig {
         ClassLoader classLoader = JdbcOAuth2AuthorizationService.class.getClassLoader();
         List<Module> modules = SecurityJackson2Modules.getModules(classLoader);
         objectMapper.registerModules(modules);
+        objectMapper.registerModule(new OAuth2AuthorizationServerJackson2Module());
 
         // Mantendo seu Mixin para serialização funcionar
         objectMapper.addMixIn(UserDetailsImpl.class, UserDetailsImplMixin.class);
+        objectMapper.addMixIn(Long.class, LongMixin.class);
 
         rowMapper.setObjectMapper(objectMapper);
         service.setAuthorizationRowMapper(rowMapper);
@@ -263,7 +367,7 @@ public class SecurityConfig {
     // --- CRIPTOGRAFIA ---
 
     @Bean
-    public JWKSource<SecurityContext> jwkSource() {
+    public JWKSource<SecurityContext> jwkSource(Environment environment) {
         RSAKey rsaKey;
 
         if (publicKeyString != null && !publicKeyString.isBlank() &&
@@ -278,6 +382,10 @@ public class SecurityConfig {
                     .build();
 
         } else {
+            String[] profiles = environment.getActiveProfiles();
+            if (profiles.length == 0 || !Set.of("dev", "test").containsAll(Arrays.asList(profiles))) {
+                throw new IllegalStateException("Configure as chaves RSA pública e privada para assinar os tokens.");
+            }
             log.warn("Usando chaves RSA geradas em memória");
 
             KeyPair keyPair = RsaKeyUtils.generateKeyPair();
@@ -301,6 +409,11 @@ public class SecurityConfig {
     }
 
     @Bean
+    public AuthenticationEventPublisher authenticationEventPublisher(ApplicationEventPublisher applicationEventPublisher) {
+        return new DefaultAuthenticationEventPublisher(applicationEventPublisher);
+    }
+
+    @Bean
     public AuthenticationSuccessHandler customAuthenticationSuccessHandler() {
         return (request, response, authentication) -> {
             RequestCache requestCache = new HttpSessionRequestCache();
@@ -313,8 +426,11 @@ public class SecurityConfig {
 
             String targetUrl = savedRequest.getRedirectUrl();
             requestCache.removeRequest(request, response);
-            response.sendRedirect(targetUrl);
+            response.sendRedirect(FrontendOrigin.resolvePostLoginRedirect(frontendBaseUrl, targetUrl));
         };
+    }
+
+    private abstract static class LongMixin {
     }
 
 }

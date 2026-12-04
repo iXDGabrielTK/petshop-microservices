@@ -37,6 +37,7 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -81,12 +82,36 @@ public class VendaService {
     public Venda iniciarVenda(VendaRequest pedido) {
         log.debug("Processando início de venda. Verificando disponibilidade de estoque...");
 
+        if (pedido == null || pedido.itens() == null || pedido.itens().isEmpty()) {
+            throw new BusinessException("O carrinho não pode estar vazio.");
+        }
+        for (ItemVendaRequest itemRequest : pedido.itens()) {
+            if (itemRequest == null || itemRequest.produtoId() == null) {
+                throw new BusinessException("Item de venda inválido.");
+            }
+            if (itemRequest.quantidade() == null || itemRequest.quantidade().signum() <= 0) {
+                throw new BusinessException("A quantidade do item deve ser maior que zero.");
+            }
+        }
+
         Map<Long, ProdutoCheckoutView> produtos = carregarCatalogo(pedido);
-        Venda venda = vendaRepository.save(new Venda());
+        Map<Long, BigDecimal> quantidadesConsolidadas = new LinkedHashMap<>();
 
         for (ItemVendaRequest itemRequest : pedido.itens()) {
             ProdutoCheckoutView prod = produtos.get(itemRequest.produtoId());
-            venda.adicionarItem(prod.id(), prod.nome(), prod.precoVenda(), itemRequest.quantidade());
+            if (!prod.unidadeMedida().permiteQuantidadeFracionaria()
+                    && itemRequest.quantidade().stripTrailingZeros().scale() > 0) {
+                throw new BusinessException(
+                        "Produto vendido por unidade (UN) não aceita quantidade fracionária: " + prod.nome());
+            }
+            quantidadesConsolidadas.merge(itemRequest.produtoId(), itemRequest.quantidade(), BigDecimal::add);
+        }
+
+        Venda venda = vendaRepository.save(new Venda());
+
+        for (Map.Entry<Long, BigDecimal> entry : quantidadesConsolidadas.entrySet()) {
+            ProdutoCheckoutView prod = produtos.get(entry.getKey());
+            venda.adicionarItem(prod.id(), prod.nome(), prod.precoVenda(), entry.getValue(), prod.unidadeMedida());
         }
 
         estoqueCommandService.reservar(comandoPara(venda));

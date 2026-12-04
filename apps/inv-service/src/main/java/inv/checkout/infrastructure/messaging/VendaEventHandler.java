@@ -5,7 +5,7 @@
  */
 package inv.checkout.infrastructure.messaging;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import common.exception.BusinessException;
 import inv.checkout.domain.model.Pagamento;
@@ -26,11 +26,13 @@ import io.micrometer.core.instrument.MeterRegistry;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.amqp.AmqpRejectAndDontRequeueException;
+import org.springframework.amqp.core.Message;
 import org.springframework.amqp.rabbit.annotation.RabbitListener;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.io.IOException;
 import java.math.BigDecimal;
 
 @Slf4j
@@ -49,9 +51,9 @@ public class VendaEventHandler {
 
     @RabbitListener(queues = RabbitMQConfig.QUEUE_PAGAMENTO_CONFIRMADO)
     @Transactional
-    public void handlePagamentoConfirmado(String payload) {
+    public void handlePagamentoConfirmado(Message message) {
         try {
-            PagamentoConfirmadoEvent event = objectMapper.readValue(payload, PagamentoConfirmadoEvent.class);
+            PagamentoConfirmadoEvent event = deserializarEvento(message);
 
             Venda venda = vendaRepository.findByIdWithLock(event.vendaId())
                     .orElseThrow(() -> new BusinessException("Venda não encontrada"));
@@ -83,11 +85,25 @@ public class VendaEventHandler {
 
             // Condição 3 (Processamento normal): venda aceita pagamento
             if (venda.getStatus().aceitaPagamento()) {
+                BigDecimal valorRecebido = pagamento.getValorRecebido() != null ? pagamento.getValorRecebido() : BigDecimal.ZERO;
+                if (pagamento.getMetodo().isEletronico()) {
+                    BigDecimal valorTotal = venda.getValorTotal() != null ? venda.getValorTotal() : BigDecimal.ZERO;
+                    BigDecimal valorPago = venda.getValorPago() != null ? venda.getValorPago() : BigDecimal.ZERO;
+                    BigDecimal saldoRestante = valorTotal.subtract(valorPago);
+                    if (valorRecebido.compareTo(saldoRestante) > 0) {
+                        pagamento.marcarComoExcedenteParaEstorno();
+                        pagamentoRepository.save(pagamento);
+                        meterRegistry.counter(METRICA_PAGAMENTO_EXCEDENTE).increment();
+                        log.warn("Pagamento eletrônico {} excede o saldo restante da venda {} (valorRecebido={}, saldoRestante={}). Marcado como excedente para estorno.",
+                                pagamento.getId(), venda.getId(), valorRecebido, saldoRestante);
+                        return;
+                    }
+                }
+
                 BigDecimal trocoAnterior = venda.getValorTroco() != null ? venda.getValorTroco() : BigDecimal.ZERO;
                 venda.registrarPagamentoConfirmado(pagamento);
                 BigDecimal trocoAtual = venda.getValorTroco() != null ? venda.getValorTroco() : BigDecimal.ZERO;
                 BigDecimal trocoDestePagamento = trocoAtual.subtract(trocoAnterior).max(BigDecimal.ZERO);
-                BigDecimal valorRecebido = pagamento.getValorRecebido() != null ? pagamento.getValorRecebido() : BigDecimal.ZERO;
                 BigDecimal valorLiquidoRetido = valorRecebido.subtract(trocoDestePagamento).max(BigDecimal.ZERO);
 
                 if (venda.estaPaga()) {
@@ -115,12 +131,40 @@ public class VendaEventHandler {
             // Condição 4: Demais estados incompatíveis com pagamento
             throw new BusinessException("Venda em status inválido para confirmação de pagamento: " + venda.getStatus());
 
-        } catch (JsonProcessingException | BusinessException e) {
+        } catch (IOException | IllegalArgumentException | BusinessException e) {
             log.error("Erro não-retentável ao processar evento de confirmação de pagamento. Mensagem enviada para DLQ.", e);
             throw new AmqpRejectAndDontRequeueException(e);
         } catch (Exception e) {
             log.error("Erro ao processar evento. Voltará para a fila.", e);
             throw new RuntimeException(e);
         }
+    }
+
+    private PagamentoConfirmadoEvent deserializarEvento(Message message) throws IOException {
+        if (message == null) {
+            throw new BusinessException("Payload de pagamento confirmado nulo.");
+        }
+
+        PagamentoConfirmadoEvent event = deserializarBytes(message.getBody());
+
+        if (event == null || event.vendaId() == null || event.pagamentoId() == null) {
+            throw new BusinessException(
+                    "Evento de pagamento confirmado inválido: vendaId e pagamentoId são obrigatórios.");
+        }
+        return event;
+    }
+
+    private PagamentoConfirmadoEvent deserializarBytes(byte[] body) throws IOException {
+        if (body == null || body.length == 0) {
+            throw new BusinessException("Payload de pagamento confirmado vazio.");
+        }
+        JsonNode root = objectMapper.readTree(body);
+        if (root == null || root.isNull()) {
+            throw new BusinessException("Payload de pagamento confirmado nulo.");
+        }
+        if (root.isTextual()) {
+            return objectMapper.readValue(root.asText(), PagamentoConfirmadoEvent.class);
+        }
+        return objectMapper.treeToValue(root, PagamentoConfirmadoEvent.class);
     }
 }

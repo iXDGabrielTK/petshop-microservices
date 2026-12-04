@@ -5,6 +5,9 @@
  */
 package auth.config;
 
+import auth.security.ClientIpResolver;
+import auth.security.FrontendOrigin;
+import auth.security.LoginAttemptService;
 import auth.security.filter.CookieRefreshTokenRequestFilter;
 import auth.security.filter.RefreshTokenCookieFilter;
 import auth.security.handler.CookieClearingLogoutHandler;
@@ -13,12 +16,16 @@ import com.nimbusds.jose.jwk.source.JWKSource;
 import com.nimbusds.jose.proc.SecurityContext;
 import common.security.RsaKeyUtils;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.mock.env.MockEnvironment;
+import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.mock.web.MockHttpSession;
@@ -31,7 +38,7 @@ import org.springframework.security.oauth2.server.authorization.OAuth2TokenType;
 import org.springframework.security.oauth2.server.authorization.token.JwtEncodingContext;
 import org.springframework.security.oauth2.server.authorization.token.OAuth2TokenCustomizer;
 import org.springframework.security.web.authentication.AuthenticationSuccessHandler;
-import org.springframework.security.web.savedrequest.DefaultSavedRequest;
+import org.springframework.security.web.savedrequest.SavedRequest;
 import org.springframework.security.web.savedrequest.HttpSessionRequestCache;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.web.cors.CorsConfiguration;
@@ -41,6 +48,7 @@ import java.security.KeyPair;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.*;
 
 @ExtendWith(MockitoExtension.class)
@@ -56,6 +64,12 @@ class SecurityConfigTest {
     @Mock
     private CookieClearingLogoutHandler cookieClearingLogoutHandler;
 
+    @Mock
+    private LoginAttemptService loginAttemptService;
+
+    @Mock
+    private ClientIpResolver clientIpResolver;
+
     private SecurityConfig securityConfig;
 
     @BeforeEach
@@ -63,7 +77,9 @@ class SecurityConfigTest {
         securityConfig = new SecurityConfig(
                 cookieRefreshTokenRequestFilter,
                 refreshTokenCookieFilter,
-                cookieClearingLogoutHandler
+                cookieClearingLogoutHandler,
+                loginAttemptService,
+                clientIpResolver
         );
         ReflectionTestUtils.setField(securityConfig, "frontendBaseUrl", "http://localhost:5173");
         ReflectionTestUtils.setField(securityConfig, "corsAllowedMethods", "GET,POST,PUT,DELETE,OPTIONS");
@@ -188,6 +204,7 @@ class SecurityConfigTest {
             AuthenticationSuccessHandler handler = securityConfig.customAuthenticationSuccessHandler();
 
             MockHttpServletRequest request = new MockHttpServletRequest("GET", "/oauth2/authorize");
+            request.setServerPort(5173);
             request.setQueryString("client_id=petshop-client");
             MockHttpSession session = new MockHttpSession();
             request.setSession(session);
@@ -206,8 +223,116 @@ class SecurityConfigTest {
 
             handler.onAuthenticationSuccess(loginRequest, loginResponse, auth);
 
-            assertThat(loginResponse.getRedirectedUrl()).contains("/oauth2/authorize?client_id=petshop-client");
+            assertThat(loginResponse.getRedirectedUrl()).isEqualTo("/oauth2/authorize?client_id=petshop-client&continue");
         }
+
+        @Test
+        @DisplayName("Deve preservar fluxo /oauth2/authorize como path relativo para DefaultSavedRequest em host e porta do auth-service")
+        void devePreservarFluxoOAuth2AuthorizeComoPathRelativoParaDefaultSavedRequest() throws Exception {
+            AuthenticationSuccessHandler handler = securityConfig.customAuthenticationSuccessHandler();
+
+            MockHttpServletRequest authorizeRequest = new MockHttpServletRequest("GET", "/oauth2/authorize");
+            authorizeRequest.setServerName("localhost");
+            authorizeRequest.setServerPort(8081);
+            authorizeRequest.setQueryString("client_id=petshop-client&response_type=code");
+            MockHttpSession session = new MockHttpSession();
+            authorizeRequest.setSession(session);
+
+            MockHttpServletResponse authorizeResponse = new MockHttpServletResponse();
+            HttpSessionRequestCache requestCache = new HttpSessionRequestCache();
+            requestCache.saveRequest(authorizeRequest, authorizeResponse);
+
+            MockHttpServletRequest loginRequest = new MockHttpServletRequest("POST", "/login");
+            loginRequest.setSession(session);
+            MockHttpServletResponse loginResponse = new MockHttpServletResponse();
+
+            handler.onAuthenticationSuccess(loginRequest, loginResponse, mock(Authentication.class));
+
+            assertThat(loginResponse.getRedirectedUrl())
+                    .isEqualTo("/oauth2/authorize?client_id=petshop-client&response_type=code&continue");
+        }
+
+        @Test
+        @DisplayName("Não deve vazar host externo quando SavedRequest apontar para /oauth2/authorize em domínio malicioso")
+        void naoDeveVazarHostExternoParaAuthorizeEmDominioExterno() throws Exception {
+            SavedRequest saved = mock(SavedRequest.class);
+            when(saved.getRedirectUrl()).thenReturn("http://evil.com/oauth2/authorize?client_id=petshop-client");
+            MockHttpServletRequest request = new MockHttpServletRequest();
+            request.getSession().setAttribute("SPRING_SECURITY_SAVED_REQUEST", saved);
+            MockHttpServletResponse response = new MockHttpServletResponse();
+
+            securityConfig.customAuthenticationSuccessHandler().onAuthenticationSuccess(request, response, null);
+
+            assertThat(response.getRedirectedUrl())
+                    .isEqualTo("/oauth2/authorize?client_id=petshop-client")
+                    .doesNotContain("evil.com");
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "/authorized,/authorized",
+            "/conta?voltar=%2Fpedidos,/conta?voltar=%2Fpedidos",
+            "http://LOCALHOST:5173/app,http://LOCALHOST:5173/app",
+            "http://localhost:8081/oauth2/authorize?client_id=petshop-client&response_type=code,/oauth2/authorize?client_id=petshop-client&response_type=code",
+            "http://evil.com/oauth2/authorize?client_id=petshop-client,/oauth2/authorize?client_id=petshop-client",
+            "http://evil.com/foo,http://localhost:5173",
+            "http://localhost:8081/oauth2/%61uthorize?client_id=petshop-client,/oauth2/authorize?client_id=petshop-client",
+            "http://localhost:8081/oauth2/authorize?x=%0d%0a,http://localhost:5173",
+            "//example.org/app,http://localhost:5173",
+            "/\\example.org,http://localhost:5173",
+            "/%5cexample.org,http://localhost:5173",
+            "/%2fexample.org,http://localhost:5173",
+            "/app%0d%0a,http://localhost:5173",
+            "/app\tperfil,http://localhost:5173",
+            "/conta?voltar=%5Cevil.com,http://localhost:5173",
+            "/conta?voltar=%255Cevil.com,http://localhost:5173",
+            "/conta#%5Cevil.com,http://localhost:5173",
+            "http://localhost:5173/app?next=%5cevil.com,http://localhost:5173",
+            "http://localhost:8081/oauth2/authorize?x=%5C,http://localhost:5173",
+            "http://localhost:8081/oauth2/authorize?x=%255c,http://localhost:5173",
+            "http://localhost:8081/oauth2/authorize?client_id=petshop-client#%5c,http://localhost:5173",
+            "http://usuario@localhost:8081/oauth2/authorize?client_id=petshop-client,http://localhost:5173",
+            "/oauth2/authorize?x=%5c,http://localhost:5173",
+            "/conta?q=banho%20e%20tosa&tag=a+b&k=v,/conta?q=banho%20e%20tosa&tag=a+b&k=v",
+            "http://localhost:8081/oauth2/authorize?client_id=petshop-client&scope=pets%20read&state=a+b=c,/oauth2/authorize?client_id=petshop-client&scope=pets%20read&state=a+b=c",
+            "http://localhost:8081/oauth2/authorize?client_id=petshop-client&redirect_uri=http%3A%2F%2Flocalhost%3A5173%2Fauthorized,/oauth2/authorize?client_id=petshop-client&redirect_uri=http%3A%2F%2Flocalhost%3A5173%2Fauthorized",
+            "data:text/plain, http://localhost:5173",
+            "http://usuario@localhost:5173/app,http://localhost:5173",
+            "https://localhost:5173/app,http://localhost:5173",
+            "http://localhost:5174,http://localhost:5173",
+            "https://example.org/,http://localhost:5173"
+    })
+    void restringeRedirectSalvo(String target, String expected) throws Exception {
+        SavedRequest saved = mock(SavedRequest.class);
+        when(saved.getRedirectUrl()).thenReturn(target);
+        MockHttpServletRequest request = new MockHttpServletRequest();
+        request.getSession().setAttribute("SPRING_SECURITY_SAVED_REQUEST", saved);
+        MockHttpServletResponse response = new MockHttpServletResponse();
+
+        securityConfig.customAuthenticationSuccessHandler().onAuthenticationSuccess(request, response, null);
+
+        assertThat(response.getRedirectedUrl()).isEqualTo(expected);
+        assertThat(request.getSession().getAttribute("SPRING_SECURITY_SAVED_REQUEST")).isNull();
+    }
+
+    @Test
+    @DisplayName("FrontendOrigin deve rejeitar %5C decodificado na query preservando rawQuery nas URLs aceitas")
+    void deveRejeitarBarraInvertidaDecodificadaNaQueryPreservandoRawQuery() {
+        String frontend = "http://localhost:5173";
+
+        assertThat(FrontendOrigin.acceptsRedirect(frontend, "/conta?voltar=%5Cevil.com")).isFalse();
+        assertThat(FrontendOrigin.acceptsRedirect(frontend, "http://localhost:5173/app?next=%5cevil.com")).isFalse();
+        assertThat(FrontendOrigin.acceptsRedirect(frontend, "/conta?voltar=%2Fpedidos")).isTrue();
+
+        assertThat(FrontendOrigin.resolvePostLoginRedirect(frontend, "http://localhost:8081/oauth2/authorize?x=%5C"))
+                .isEqualTo(frontend);
+        assertThat(FrontendOrigin.resolvePostLoginRedirect(frontend, "/oauth2/authorize?x=%5c"))
+                .isEqualTo(frontend);
+        assertThat(FrontendOrigin.resolvePostLoginRedirect(
+                frontend,
+                "http://localhost:8081/oauth2/authorize?client_id=petshop-client&redirect_uri=http%3A%2F%2Flocalhost%3A5173%2Fauthorized"))
+                .isEqualTo("/oauth2/authorize?client_id=petshop-client&redirect_uri=http%3A%2F%2Flocalhost%3A5173%2Fauthorized");
     }
 
     @Nested
@@ -217,8 +342,18 @@ class SecurityConfigTest {
         @Test
         @DisplayName("Deve gerar chaves em memória quando chaves não estiverem configuradas nas properties")
         void deveGerarChavesEmMemoria() {
-            JWKSource<SecurityContext> jwkSource = securityConfig.jwkSource();
+            MockEnvironment environment = new MockEnvironment();
+            environment.setActiveProfiles("test");
+            JWKSource<SecurityContext> jwkSource = securityConfig.jwkSource(environment);
             assertThat(jwkSource).isNotNull();
+        }
+
+        @Test
+        void exigeChavesForaDosPerfisLocais() {
+            MockEnvironment environment = new MockEnvironment();
+            assertThatThrownBy(() -> securityConfig.jwkSource(environment)).isInstanceOf(IllegalStateException.class);
+            environment.setActiveProfiles("prod", "dev");
+            assertThatThrownBy(() -> securityConfig.jwkSource(environment)).isInstanceOf(IllegalStateException.class);
         }
 
         @Test
@@ -231,7 +366,7 @@ class SecurityConfigTest {
             ReflectionTestUtils.setField(securityConfig, "publicKeyString", pubKeyPem);
             ReflectionTestUtils.setField(securityConfig, "privateKeyString", privKeyPem);
 
-            JWKSource<SecurityContext> jwkSource = securityConfig.jwkSource();
+            JWKSource<SecurityContext> jwkSource = securityConfig.jwkSource(new MockEnvironment());
             assertThat(jwkSource).isNotNull();
         }
     }
@@ -248,6 +383,20 @@ class SecurityConfigTest {
             assertThat(settings.getTokenEndpoint()).isEqualTo("/oauth2/token");
             assertThat(settings.getAuthorizationEndpoint()).isEqualTo("/oauth2/authorize");
             assertThat(settings.getJwkSetEndpoint()).isEqualTo("/oauth2/jwks");
+        }
+
+        @Test
+        @DisplayName("Deve desabilitar o registro global no container Servlet para os filtros de cookie do authorization server")
+        void deveDesabilitarRegistroGlobalDosFiltrosDeCookie() {
+            FilterRegistrationBean<CookieRefreshTokenRequestFilter> reqReg =
+                    securityConfig.cookieRefreshTokenRequestFilterRegistration(cookieRefreshTokenRequestFilter);
+            FilterRegistrationBean<RefreshTokenCookieFilter> resReg =
+                    securityConfig.refreshTokenCookieFilterRegistration(refreshTokenCookieFilter);
+
+            assertThat(reqReg.isEnabled()).isFalse();
+            assertThat(reqReg.getFilter()).isSameAs(cookieRefreshTokenRequestFilter);
+            assertThat(resReg.isEnabled()).isFalse();
+            assertThat(resReg.getFilter()).isSameAs(refreshTokenCookieFilter);
         }
     }
 }

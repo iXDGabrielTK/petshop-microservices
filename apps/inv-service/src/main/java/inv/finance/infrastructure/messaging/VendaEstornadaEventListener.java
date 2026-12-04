@@ -21,6 +21,7 @@ import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
 import java.util.Optional;
 
 /**
@@ -35,6 +36,8 @@ import java.util.Optional;
 @RequiredArgsConstructor
 public class VendaEstornadaEventListener {
 
+    private static final int MAX_PAYLOAD_LOG = 256;
+
     private final LancamentoFinanceiroRepository lancamentoRepository;
     private final ApplicationEventPublisher eventPublisher;
     private final ObjectMapper objectMapper;
@@ -42,46 +45,46 @@ public class VendaEstornadaEventListener {
 
     @Transactional
     @RabbitListener(queues = RabbitMQConfig.QUEUE_VENDA_ESTORNADA)
-    public void handleVendaEstornada(Object message) {
+    public void handleVendaEstornada(Message message) {
         if (message == null) {
             log.warn("Mensagem nula recebida na fila de estorno. Ignorando.");
             return;
         }
 
+        byte[] body = message.getBody();
+        if (body == null || body.length == 0) {
+            log.error("Payload vazio recebido para VendaEstornadaEvent. Mensagem enviada para DLQ.");
+            throw new AmqpRejectAndDontRequeueException("Payload inválido para VendaEstornadaEvent (vazio)");
+        }
+
         VendaEstornadaEvent event;
-        if (message instanceof VendaEstornadaEvent e) {
-            event = e;
-        } else if (message instanceof Message m) {
-            try {
-                event = objectMapper.readValue(m.getBody(), VendaEstornadaEvent.class);
-            } catch (Exception e) {
-                log.error("Erro não-retentável ao desserializar payload de Message para VendaEstornadaEvent. Mensagem enviada para DLQ.", e);
-                throw new AmqpRejectAndDontRequeueException(e);
-            }
-        } else if (message instanceof String s) {
-            try {
-                event = objectMapper.readValue(s, VendaEstornadaEvent.class);
-            } catch (JsonProcessingException e) {
-                log.error("Erro não-retentável ao desserializar JSON de VendaEstornadaEvent: {}. Mensagem enviada para DLQ.", s, e);
-                throw new AmqpRejectAndDontRequeueException(e);
-            }
-        } else if (message instanceof byte[] b) {
-            try {
-                event = objectMapper.readValue(b, VendaEstornadaEvent.class);
-            } catch (Exception e) {
-                log.error("Erro não-retentável ao desserializar bytes de VendaEstornadaEvent. Mensagem enviada para DLQ.", e);
-                throw new AmqpRejectAndDontRequeueException(e);
-            }
-        } else {
-            try {
-                event = objectMapper.convertValue(message, VendaEstornadaEvent.class);
-            } catch (Exception e) {
-                log.error("Tipo de mensagem não suportado para VendaEstornadaEvent: {}. Mensagem enviada para DLQ.", message.getClass().getName(), e);
-                throw new AmqpRejectAndDontRequeueException(e);
-            }
+        try {
+            event = objectMapper.readValue(body, VendaEstornadaEvent.class);
+        } catch (JsonProcessingException e) {
+            log.error("Erro ao desserializar JSON de VendaEstornadaEvent ({}): {}. Mensagem enviada para DLQ.",
+                    e.getClass().getSimpleName(), trechoParaLog(new String(body, StandardCharsets.UTF_8)));
+            throw rejeicaoDePayload(e);
+        } catch (Exception e) {
+            log.error("Erro ao desserializar Message para VendaEstornadaEvent ({}). Mensagem enviada para DLQ.",
+                    e.getClass().getSimpleName());
+            throw rejeicaoDePayload(e);
         }
 
         processar(event);
+    }
+
+    private static String trechoParaLog(String payload) {
+        int fim = Math.min(MAX_PAYLOAD_LOG, payload.length());
+        if (fim > 0 && Character.isHighSurrogate(payload.charAt(fim - 1))) {
+            fim--;
+        }
+        return payload.substring(0, fim).replace('\r', ' ').replace('\n', ' ');
+    }
+
+    private static AmqpRejectAndDontRequeueException rejeicaoDePayload(Exception erro) {
+        // O contêiner também registra a rejeição. A mensagem do parser pode incluir o payload bruto.
+        return new AmqpRejectAndDontRequeueException("Payload inválido para VendaEstornadaEvent (" +
+                erro.getClass().getSimpleName() + ")");
     }
 
     private void processar(VendaEstornadaEvent event) {

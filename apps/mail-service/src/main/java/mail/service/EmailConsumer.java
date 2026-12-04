@@ -11,6 +11,7 @@ import mail.model.ProcessedEvent;
 import mail.repository.ProcessedEventRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.amqp.AmqpRejectAndDontRequeueException;
 import org.springframework.amqp.rabbit.annotation.RabbitListener;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.mail.SimpleMailMessage;
@@ -19,6 +20,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDateTime;
+import java.util.regex.Pattern;
 
 @Service
 public class EmailConsumer {
@@ -29,6 +31,7 @@ public class EmailConsumer {
     @Value("${initial.admin.email}")
     private String adminEmail;
 
+    private static final Pattern CONTROLES = Pattern.compile("[\r\n\\p{Cntrl}]+");
     private final Logger logger = LoggerFactory.getLogger(EmailConsumer.class);
     private final JavaMailSender mailSender;
     private final ProcessedEventRepository processedEventRepository;
@@ -42,9 +45,10 @@ public class EmailConsumer {
     @Transactional
     @RabbitListener(queues = mail.config.RabbitMQConfig.QUEUE_NAME)
     public void receivePasswordResetMessage(PasswordResetMessage message) {
+        validarResetSenha(message);
         if (isDuplicated(message.getEventId())) return;
 
-        logger.info("Recebido pedido v{} de reset para: {}", message.getVersion(), message.getEmail());
+        logger.info("Recebido pedido v{} de reset para: {}", message.getVersion(), mascararEmail(message.getEmail()));
 
         try {
             switch (message.getVersion()) {
@@ -71,9 +75,10 @@ public class EmailConsumer {
     @Transactional
     @RabbitListener(queues = mail.config.RabbitMQConfig.LOW_STOCK_QUEUE)
     public void receiveLowStockMessage(EstoqueBaixoMessage message) {
+        validarEstoqueBaixo(message);
         if (isDuplicated(message.eventId())) return;
 
-        logger.info("Recebido alerta v{} de estoque: {}", message.version(), message.nomeProduto());
+        logger.info("Recebido alerta v{} de estoque: {}", message.version(), sanitizar(message.nomeProduto()));
 
         try {
             switch (message.version()) {
@@ -96,11 +101,66 @@ public class EmailConsumer {
         }
     }
 
+    private static void validarResetSenha(PasswordResetMessage message) {
+        if (message == null) {
+            throw new AmqpRejectAndDontRequeueException("Mensagem de reset de senha nula");
+        }
+        if (message.getEventId() == null || message.getEventId().isBlank()) {
+            throw new AmqpRejectAndDontRequeueException("eventId obrigatório na mensagem de reset de senha");
+        }
+        if (!emailValido(message.getEmail())) {
+            throw new AmqpRejectAndDontRequeueException("Destinatário inválido na mensagem de reset de senha");
+        }
+        if (message.getToken() == null || message.getToken().isBlank() || CONTROLES.matcher(message.getToken()).find()) {
+            throw new AmqpRejectAndDontRequeueException("Token inválido na mensagem de reset de senha");
+        }
+    }
+
+    private static void validarEstoqueBaixo(EstoqueBaixoMessage message) {
+        if (message == null) {
+            throw new AmqpRejectAndDontRequeueException("Mensagem de estoque baixo nula");
+        }
+        if (message.eventId() == null || message.eventId().isBlank()) {
+            throw new AmqpRejectAndDontRequeueException("eventId obrigatório na mensagem de estoque baixo");
+        }
+        if (message.nomeProduto() == null || message.nomeProduto().isBlank()) {
+            throw new AmqpRejectAndDontRequeueException("nomeProduto obrigatório na mensagem de estoque baixo");
+        }
+        if (message.estoqueAtual() == null) {
+            throw new AmqpRejectAndDontRequeueException("estoqueAtual obrigatório na mensagem de estoque baixo");
+        }
+    }
+
+    private static boolean emailValido(String email) {
+        if (email == null || email.isBlank() || CONTROLES.matcher(email).find()) {
+            return false;
+        }
+        for (int i = 0; i < email.length(); i++) {
+            if (Character.isWhitespace(email.charAt(i))) {
+                return false;
+            }
+        }
+        int arroba = email.indexOf('@');
+        return arroba > 0 && arroba == email.lastIndexOf('@') && arroba < email.length() - 1;
+    }
+
     // --- MÉTODOS AUXILIARES ---
+
+    private static String sanitizar(String nome) {
+        return nome == null ? "" : CONTROLES.matcher(nome).replaceAll(" ");
+    }
+
+    private static String mascararEmail(String email) {
+        if (email == null || CONTROLES.matcher(email).find()) return "***";
+        int separador = email.indexOf('@');
+        if (separador <= 0 || separador != email.lastIndexOf('@') || separador == email.length() - 1) return "***";
+        String prefixo = separador == 1 ? "" : email.substring(0, 1);
+        return prefixo + "***" + email.substring(separador);
+    }
 
     private boolean isDuplicated(String eventId) {
         if (eventId != null && processedEventRepository.existsByEventId(eventId)) {
-            logger.warn("♻️ Evento duplicado ignorado: {}", eventId);
+            logger.warn("♻️ Evento duplicado ignorado: {}", sanitizar(eventId));
             return true;
         }
         return false;
@@ -109,15 +169,16 @@ public class EmailConsumer {
     private void markAsProcessed(String eventId, String type) {
         if (eventId != null) {
             processedEventRepository.save(new ProcessedEvent(eventId, LocalDateTime.now(), type));
-            logger.info("✅ Evento {} processado e salvo.", eventId);
+            logger.info("✅ Evento {} processado e salvo.", sanitizar(eventId));
         }
     }
 
     private void processarEstoqueV1(EstoqueBaixoMessage dados) {
         SimpleMailMessage email = new SimpleMailMessage();
         email.setTo(adminEmail);
-        email.setSubject("[v1] ALERTA: Estoque Baixo - " + dados.nomeProduto());
-        email.setText("Produto: " + dados.nomeProduto() + "\nEstoque Atual: " + dados.estoqueAtual());
+        String nomeProduto = sanitizar(dados.nomeProduto());
+        email.setSubject("[v1] ALERTA: Estoque Baixo - " + nomeProduto);
+        email.setText("Produto: " + nomeProduto + "\nEstoque Atual: " + dados.estoqueAtual());
         mailSender.send(email);
     }
 
@@ -128,7 +189,7 @@ public class EmailConsumer {
 
         String link = frontendBaseUrl + "/redefinir-senha?token=" + dados.getToken();
 
-        email.setText("Olá " + dados.getNomeUsuario() + ",\n\n" +
+        email.setText("Olá " + sanitizar(dados.getNomeUsuario()) + ",\n\n" +
                 "Recebemos um pedido para redefinir sua senha.\n" +
                 "Clique no link abaixo (Válido por 1 hora):\n\n" +
                 link + "\n\n" +

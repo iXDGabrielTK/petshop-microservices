@@ -110,7 +110,7 @@ class PagamentoServiceTest {
             BigDecimal valor = new BigDecimal("45.90");
             String nsu = "PIX-E2E-123";
 
-            Pagamento pagamento = criarPagamento(pagamentoId, vendaId, MetodoPagamento.PIX, StatusPagamento.PENDENTE);
+            Pagamento pagamento = criarPagamento(pagamentoId, vendaId, MetodoPagamento.PIX, StatusPagamento.PENDENTE, valor, UUID.randomUUID());
             when(pagamentoRepository.findByIdWithLock(pagamentoId)).thenReturn(Optional.of(pagamento));
 
             // ACT 1 — Primeira entrega de webhook: confirmação normal
@@ -170,7 +170,7 @@ class PagamentoServiceTest {
             BigDecimal valor = new BigDecimal("150.00");
             String nsu = "NSU-CREDITO-01";
 
-            Pagamento pagamento = criarPagamento(pagamentoId, vendaId, MetodoPagamento.CARTAO_CREDITO, StatusPagamento.PROCESSANDO);
+            Pagamento pagamento = criarPagamento(pagamentoId, vendaId, MetodoPagamento.CARTAO_CREDITO, StatusPagamento.PROCESSANDO, valor, UUID.randomUUID());
             when(pagamentoRepository.findByIdWithLock(pagamentoId)).thenReturn(Optional.of(pagamento));
 
             pagamentoService.confirmarPagamentoWebhook(pagamentoId, valor, nsu);
@@ -192,7 +192,7 @@ class PagamentoServiceTest {
             BigDecimal valor = new BigDecimal("60.00");
             String nsu = "NSU-DEBITO-01";
 
-            Pagamento pagamento = criarPagamento(pagamentoId, vendaId, MetodoPagamento.CARTAO_DEBITO, StatusPagamento.PROCESSANDO);
+            Pagamento pagamento = criarPagamento(pagamentoId, vendaId, MetodoPagamento.CARTAO_DEBITO, StatusPagamento.PROCESSANDO, valor, UUID.randomUUID());
             when(pagamentoRepository.findByIdWithLock(pagamentoId)).thenReturn(Optional.of(pagamento));
 
             pagamentoService.confirmarPagamentoWebhook(pagamentoId, valor, nsu);
@@ -303,7 +303,7 @@ class PagamentoServiceTest {
             BigDecimal valor = new BigDecimal("45.90");
             String nsu = "PIX-E2E-123";
 
-            Pagamento pagamento = criarPagamento(pagamentoId, vendaId, MetodoPagamento.PIX, StatusPagamento.PENDENTE);
+            Pagamento pagamento = criarPagamento(pagamentoId, vendaId, MetodoPagamento.PIX, StatusPagamento.PENDENTE, valor, UUID.randomUUID());
             when(pagamentoRepository.findByIdWithLock(pagamentoId)).thenReturn(Optional.of(pagamento));
 
             pagamentoService.confirmarPagamentoWebhook(pagamentoId, valor, nsu);
@@ -405,6 +405,26 @@ class PagamentoServiceTest {
             assertThatThrownBy(() -> pagamentoService.confirmarPagamentoWebhook(999L, new BigDecimal("100.00"), "NSU-999"))
                     .isInstanceOf(BusinessException.class)
                     .hasMessage("Pagamento não encontrado para o ID: 999");
+
+            verify(pagamentoRepository, never()).save(any());
+            verifyNoInteractions(eventPublisher);
+        }
+
+        @ParameterizedTest(name = "Método eletrônico {0} rejeita valor divergente")
+        @EnumSource(value = MetodoPagamento.class, names = {"PIX", "CARTAO_CREDITO", "CARTAO_DEBITO"})
+        @DisplayName("Deve rejeitar confirmação webhook com valor divergente para pagamento eletrônico")
+        void deveRejeitarConfirmacaoWebhookComValorDivergenteParaEletronico(MetodoPagamento metodo) {
+            Long pagamentoId = 70L;
+            StatusPagamento statusInicial = metodo.isExigeProcessamento()
+                    ? StatusPagamento.PROCESSANDO
+                    : StatusPagamento.PENDENTE;
+            Pagamento pagamento = criarPagamento(pagamentoId, 10L, metodo, statusInicial,
+                    new BigDecimal("100.00"), UUID.randomUUID());
+            when(pagamentoRepository.findByIdWithLock(pagamentoId)).thenReturn(Optional.of(pagamento));
+
+            assertThatThrownBy(() -> pagamentoService.confirmarPagamentoWebhook(pagamentoId, new BigDecimal("99.99"), "NSU-DIV"))
+                    .isInstanceOf(BusinessException.class)
+                    .hasMessage("Valor recebido diverge do valor esperado para pagamento eletrônico.");
 
             verify(pagamentoRepository, never()).save(any());
             verifyNoInteractions(eventPublisher);
@@ -566,7 +586,7 @@ class PagamentoServiceTest {
         void deveCriarIntencaoComStatusProcessandoQuandoMetodoExigeProcessamento() {
             UUID uuidRef = UUID.randomUUID();
             BigDecimal valor = new BigDecimal("150.00");
-            Venda venda = criarVenda(10L, StatusVenda.AGUARDANDO_PAGAMENTO);
+            Venda venda = criarVendaComSaldo(10L, StatusVenda.AGUARDANDO_PAGAMENTO, new BigDecimal("150.00"), BigDecimal.ZERO);
 
             when(pagamentoRepository.findByUuidReferencia(uuidRef)).thenReturn(Optional.empty());
             when(vendaRepository.findByIdWithLock(10L)).thenReturn(Optional.of(venda));
@@ -579,6 +599,170 @@ class PagamentoServiceTest {
             assertThat(id).isEqualTo(200L);
             verify(pagamentoRepository).inserirIntencaoIdempotente(
                     uuidRef, 10L, "CARTAO_CREDITO", "PROCESSANDO", valor, BigDecimal.ZERO, false, false);
+        }
+
+        @Test
+        @DisplayName("Deve rejeitar intenção eletrônica quando valor exceder saldo devedor atual da venda")
+        void deveRejeitarIntencaoEletronicaQuandoExcederSaldoDevedor() {
+            UUID uuidRef = UUID.randomUUID();
+            Venda venda = criarVendaComSaldo(10L, StatusVenda.AGUARDANDO_PAGAMENTO, new BigDecimal("100.00"), new BigDecimal("40.00"));
+
+            when(pagamentoRepository.findByUuidReferencia(uuidRef)).thenReturn(Optional.empty());
+            when(vendaRepository.findByIdWithLock(10L)).thenReturn(Optional.of(venda));
+
+            assertThatThrownBy(() -> pagamentoService.criarIntencaoPagamento(
+                    10L, MetodoPagamento.CARTAO_CREDITO, new BigDecimal("60.01"), uuidRef))
+                    .isInstanceOf(BusinessException.class)
+                    .hasMessageContaining("saldo devedor atual da venda");
+
+            verify(pagamentoRepository, never()).inserirIntencaoIdempotente(any(), any(), any(), any(), any(), any(), anyBoolean(), anyBoolean());
+        }
+
+        @Test
+        @DisplayName("Deve rejeitar intenção quando metodo ou uuidReferencia forem nulos")
+        void deveRejeitarMetodoOuUuidNulo() {
+            assertThatThrownBy(() -> pagamentoService.criarIntencaoPagamento(
+                    10L, null, new BigDecimal("50.00"), UUID.randomUUID()))
+                    .isInstanceOf(BusinessException.class)
+                    .hasMessageContaining("Método");
+
+            assertThatThrownBy(() -> pagamentoService.criarIntencaoPagamento(
+                    10L, MetodoPagamento.PIX, new BigDecimal("50.00"), null))
+                    .isInstanceOf(BusinessException.class)
+                    .hasMessageContaining("UUID");
+
+            verifyNoInteractions(pagamentoRepository, vendaRepository);
+        }
+
+        @Test
+        @DisplayName("Deve validar teto de saldo devedor para CARTAO_DEBITO (rejeitar excesso, saldo zero e aceitar igual)")
+        void deveValidarSaldoDevedorParaCartaoDebito() {
+            UUID uuidExcesso = UUID.randomUUID();
+            Venda vendaSaldo60 = criarVendaComSaldo(10L, StatusVenda.AGUARDANDO_PAGAMENTO, new BigDecimal("100.00"), new BigDecimal("40.00"));
+            when(pagamentoRepository.findByUuidReferencia(uuidExcesso)).thenReturn(Optional.empty());
+            when(vendaRepository.findByIdWithLock(10L)).thenReturn(Optional.of(vendaSaldo60));
+
+            assertThatThrownBy(() -> pagamentoService.criarIntencaoPagamento(
+                    10L, MetodoPagamento.CARTAO_DEBITO, new BigDecimal("60.01"), uuidExcesso))
+                    .isInstanceOf(BusinessException.class)
+                    .hasMessageContaining("saldo devedor atual da venda");
+
+            UUID uuidSaldoZero = UUID.randomUUID();
+            Venda vendaQuitada = criarVendaComSaldo(11L, StatusVenda.AGUARDANDO_PAGAMENTO, new BigDecimal("100.00"), new BigDecimal("100.00"));
+            when(pagamentoRepository.findByUuidReferencia(uuidSaldoZero)).thenReturn(Optional.empty());
+            when(vendaRepository.findByIdWithLock(11L)).thenReturn(Optional.of(vendaQuitada));
+
+            assertThatThrownBy(() -> pagamentoService.criarIntencaoPagamento(
+                    11L, MetodoPagamento.CARTAO_DEBITO, new BigDecimal("1.00"), uuidSaldoZero))
+                    .isInstanceOf(BusinessException.class)
+                    .hasMessageContaining("saldo devedor atual da venda");
+
+            UUID uuidIgual = UUID.randomUUID();
+            when(pagamentoRepository.findByUuidReferencia(uuidIgual)).thenReturn(Optional.empty());
+            when(pagamentoRepository.inserirIntencaoIdempotente(
+                    uuidIgual, 10L, "CARTAO_DEBITO", "PROCESSANDO", new BigDecimal("60.00"), BigDecimal.ZERO, false, false))
+                    .thenReturn(Optional.of(206L));
+
+            Long id = pagamentoService.criarIntencaoPagamento(10L, MetodoPagamento.CARTAO_DEBITO, new BigDecimal("60.00"), uuidIgual);
+            assertThat(id).isEqualTo(206L);
+        }
+
+        @Test
+        @DisplayName("Deve deduzir pagamentos CONFIRMADO ainda não contabilizados do saldo devedor para método eletrônico")
+        void deveDeduzirPagamentosConfirmadosNaoContabilizadosDoSaldoDevedorParaMetodoEletronico() {
+            Venda venda = criarVendaComSaldo(10L, StatusVenda.AGUARDANDO_PAGAMENTO, new BigDecimal("100.00"), BigDecimal.ZERO);
+            when(vendaRepository.findByIdWithLock(10L)).thenReturn(Optional.of(venda));
+            when(pagamentoRepository.somarConfirmadosNaoContabilizados(10L)).thenReturn(new BigDecimal("60.00"));
+
+            UUID uuidExcesso = UUID.randomUUID();
+            when(pagamentoRepository.findByUuidReferencia(uuidExcesso)).thenReturn(Optional.empty());
+
+            assertThatThrownBy(() -> pagamentoService.criarIntencaoPagamento(
+                    10L, MetodoPagamento.CARTAO_DEBITO, new BigDecimal("40.01"), uuidExcesso))
+                    .isInstanceOf(BusinessException.class)
+                    .hasMessageContaining("saldo devedor atual da venda");
+            verify(pagamentoRepository, never()).inserirIntencaoIdempotente(any(), any(), any(), any(), any(), any(), anyBoolean(), anyBoolean());
+
+            UUID uuidExato = UUID.randomUUID();
+            when(pagamentoRepository.findByUuidReferencia(uuidExato)).thenReturn(Optional.empty());
+            when(pagamentoRepository.inserirIntencaoIdempotente(
+                    uuidExato, 10L, "CARTAO_DEBITO", "PROCESSANDO", new BigDecimal("40.00"), BigDecimal.ZERO, false, false))
+                    .thenReturn(Optional.of(207L));
+
+            Long id = pagamentoService.criarIntencaoPagamento(10L, MetodoPagamento.CARTAO_DEBITO, new BigDecimal("40.00"), uuidExato);
+            assertThat(id).isEqualTo(207L);
+        }
+
+        @Test
+        @DisplayName("Não deve consultar pagamentos confirmados não contabilizados para DINHEIRO")
+        void naoDeveConsultarPagamentosEmVooParaDinheiro() {
+            Venda venda = criarVendaComSaldo(10L, StatusVenda.AGUARDANDO_PAGAMENTO, new BigDecimal("100.00"), BigDecimal.ZERO);
+            when(vendaRepository.findByIdWithLock(10L)).thenReturn(Optional.of(venda));
+
+            UUID uuidDinheiro = UUID.randomUUID();
+            when(pagamentoRepository.findByUuidReferencia(uuidDinheiro)).thenReturn(Optional.empty());
+            when(pagamentoRepository.inserirIntencaoIdempotente(
+                    uuidDinheiro, 10L, "DINHEIRO", "PENDENTE", new BigDecimal("150.00"), BigDecimal.ZERO, false, false))
+                    .thenReturn(Optional.of(209L));
+
+            assertThat(pagamentoService.criarIntencaoPagamento(10L, MetodoPagamento.DINHEIRO, new BigDecimal("150.00"), uuidDinheiro))
+                    .isEqualTo(209L);
+
+            verify(pagamentoRepository, never()).somarConfirmadosNaoContabilizados(any());
+        }
+
+        @Test
+        @DisplayName("Deve rejeitar intenção em PIX acima do saldo devedor e deduzir confirmados não contabilizados")
+        void deveValidarSaldoDevedorEDeduzirEmVooParaPix() {
+            Venda venda = criarVendaComSaldo(10L, StatusVenda.AGUARDANDO_PAGAMENTO, new BigDecimal("100.00"), BigDecimal.ZERO);
+            when(vendaRepository.findByIdWithLock(10L)).thenReturn(Optional.of(venda));
+            when(pagamentoRepository.somarConfirmadosNaoContabilizados(10L)).thenReturn(BigDecimal.ZERO);
+
+            UUID uuidExcessoTotal = UUID.randomUUID();
+            when(pagamentoRepository.findByUuidReferencia(uuidExcessoTotal)).thenReturn(Optional.empty());
+
+            assertThatThrownBy(() -> pagamentoService.criarIntencaoPagamento(
+                    10L, MetodoPagamento.PIX, new BigDecimal("120.00"), uuidExcessoTotal))
+                    .isInstanceOf(BusinessException.class)
+                    .hasMessageContaining("saldo devedor atual da venda");
+            verify(pagamentoRepository, never()).inserirIntencaoIdempotente(any(), any(), any(), any(), any(), any(), anyBoolean(), anyBoolean());
+
+            when(pagamentoRepository.somarConfirmadosNaoContabilizados(10L)).thenReturn(new BigDecimal("60.00"));
+            UUID uuidExcessoEmVoo = UUID.randomUUID();
+            when(pagamentoRepository.findByUuidReferencia(uuidExcessoEmVoo)).thenReturn(Optional.empty());
+
+            assertThatThrownBy(() -> pagamentoService.criarIntencaoPagamento(
+                    10L, MetodoPagamento.PIX, new BigDecimal("40.01"), uuidExcessoEmVoo))
+                    .isInstanceOf(BusinessException.class)
+                    .hasMessageContaining("saldo devedor atual da venda");
+            verify(pagamentoRepository, never()).inserirIntencaoIdempotente(any(), any(), any(), any(), any(), any(), anyBoolean(), anyBoolean());
+
+            UUID uuidExato = UUID.randomUUID();
+            when(pagamentoRepository.findByUuidReferencia(uuidExato)).thenReturn(Optional.empty());
+            when(pagamentoRepository.inserirIntencaoIdempotente(
+                    uuidExato, 10L, "PIX", "PENDENTE", new BigDecimal("40.00"), BigDecimal.ZERO, false, false))
+                    .thenReturn(Optional.of(211L));
+
+            Long id = pagamentoService.criarIntencaoPagamento(10L, MetodoPagamento.PIX, new BigDecimal("40.00"), uuidExato);
+            assertThat(id).isEqualTo(211L);
+        }
+
+        @Test
+        @DisplayName("Deve permitir intenção em DINHEIRO acima do saldo devedor (para troco)")
+        void devePermitirIntencaoDinheiroAcimaDoSaldoDevedor() {
+            UUID uuidRef = UUID.randomUUID();
+            BigDecimal valor = new BigDecimal("150.00");
+            Venda venda = criarVendaComSaldo(10L, StatusVenda.AGUARDANDO_PAGAMENTO, new BigDecimal("100.00"), BigDecimal.ZERO);
+
+            when(pagamentoRepository.findByUuidReferencia(uuidRef)).thenReturn(Optional.empty());
+            when(vendaRepository.findByIdWithLock(10L)).thenReturn(Optional.of(venda));
+            when(pagamentoRepository.inserirIntencaoIdempotente(
+                    uuidRef, 10L, "DINHEIRO", "PENDENTE", valor, BigDecimal.ZERO, false, false))
+                    .thenReturn(Optional.of(205L));
+
+            Long id = pagamentoService.criarIntencaoPagamento(10L, MetodoPagamento.DINHEIRO, valor, uuidRef);
+
+            assertThat(id).isEqualTo(205L);
         }
 
         @Test
@@ -606,7 +790,7 @@ class PagamentoServiceTest {
         void deveCriarIntencaoComStatusProcessandoQuandoCartaoDebito() {
             UUID uuidRef = UUID.randomUUID();
             BigDecimal valor = new BigDecimal("89.90");
-            Venda venda = criarVenda(15L, StatusVenda.AGUARDANDO_PAGAMENTO);
+            Venda venda = criarVendaComSaldo(15L, StatusVenda.AGUARDANDO_PAGAMENTO, new BigDecimal("89.90"), BigDecimal.ZERO);
 
             when(pagamentoRepository.findByUuidReferencia(uuidRef)).thenReturn(Optional.empty());
             when(vendaRepository.findByIdWithLock(15L)).thenReturn(Optional.of(venda));
@@ -774,6 +958,7 @@ class PagamentoServiceTest {
             inOrder.verify(pagamentoRepository).findByUuidReferencia(uuidRef);
             inOrder.verify(vendaRepository).findByIdWithLock(10L);
             inOrder.verify(pagamentoRepository).findByUuidReferencia(uuidRef);
+            inOrder.verify(pagamentoRepository).somarConfirmadosNaoContabilizados(10L);
             inOrder.verify(pagamentoRepository).inserirIntencaoIdempotente(
                     eq(uuidRef),
                     eq(10L),
@@ -930,9 +1115,15 @@ class PagamentoServiceTest {
     }
 
     private static Venda criarVenda(Long vendaId, StatusVenda status) {
+        return criarVendaComSaldo(vendaId, status, new BigDecimal("100.00"), BigDecimal.ZERO);
+    }
+
+    private static Venda criarVendaComSaldo(Long vendaId, StatusVenda status, BigDecimal valorTotal, BigDecimal valorPago) {
         Venda venda = new Venda();
         ReflectionTestUtils.setField(venda, "id", vendaId);
         ReflectionTestUtils.setField(venda, "status", status);
+        ReflectionTestUtils.setField(venda, "valorTotal", valorTotal);
+        ReflectionTestUtils.setField(venda, "valorPago", valorPago);
         return venda;
     }
 }

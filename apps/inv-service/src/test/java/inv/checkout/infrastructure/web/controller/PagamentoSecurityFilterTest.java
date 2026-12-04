@@ -14,6 +14,8 @@ import com.nimbusds.jwt.SignedJWT;
 import common.exception.GlobalExceptionHandler;
 import common.security.RsaKeyUtils;
 import inv.checkout.domain.model.StatusPagamento;
+import inv.checkout.infrastructure.web.WebhookHmacFilter;
+import inv.checkout.infrastructure.web.WebhookSecurityConfig;
 import inv.checkout.infrastructure.web.dto.ConfirmarPagamentoWebhookRequest;
 import inv.checkout.infrastructure.web.dto.CriarIntencaoPagamentoRequest;
 import inv.checkout.usecase.PagamentoService;
@@ -41,9 +43,11 @@ import org.springframework.web.context.WebApplicationContext;
 import org.springframework.web.servlet.config.annotation.EnableWebMvc;
 
 import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
 import java.security.KeyPair;
 import java.security.interfaces.RSAPrivateKey;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.Base64;
 import java.util.Date;
 import java.util.List;
@@ -69,6 +73,7 @@ class PagamentoSecurityFilterTest {
     @EnableWebMvc
     @EnableWebSecurity
     @Import({
+            WebhookSecurityConfig.class,
             SecurityConfig.class,
             PagamentoController.class,
             GlobalExceptionHandler.class
@@ -77,11 +82,14 @@ class PagamentoSecurityFilterTest {
     }
 
     private static final KeyPair KEY_PAIR = RsaKeyUtils.generateKeyPair();
+    private static final String WEBHOOK_HMAC_SECRET = "segredo-webhook-pagamento-teste-onda-2";
 
     @DynamicPropertySource
     static void configureProperties(DynamicPropertyRegistry registry) {
         String pubKey = Base64.getEncoder().encodeToString(KEY_PAIR.getPublic().getEncoded());
         registry.add("jwt.public.key", () -> pubKey);
+        registry.add("pagamento.webhook.hmac-secret", () -> WEBHOOK_HMAC_SECRET);
+        registry.add("pagamento.webhook.max-skew-seconds", () -> "300");
     }
 
     @Autowired
@@ -136,12 +144,12 @@ class PagamentoSecurityFilterTest {
     }
 
     @Nested
-    @DisplayName("1. Endpoints Públicos (Webhooks)")
-    class EndpointsPublicosTests {
+    @DisplayName("1. Webhooks Protegidos por HMAC-SHA256 + Anti-Replay")
+    class EndpointsWebhookHmacTests {
 
         @Test
-        @DisplayName("POST /pagamentos/webhook/confirmar/{id} deve passar com sucesso SEM token de autorização")
-        void devePermitirWebhookConfirmarSemToken() throws Exception {
+        @DisplayName("POST /pagamentos/webhook/confirmar/{id} deve retornar 401 quando faltar header HMAC")
+        void deveRejeitarWebhookConfirmarSemHeadersHmac() throws Exception {
             ConfirmarPagamentoWebhookRequest request = new ConfirmarPagamentoWebhookRequest(
                     new BigDecimal("150.50"),
                     "NSU-123456"
@@ -150,18 +158,189 @@ class PagamentoSecurityFilterTest {
             mockMvc.perform(post("/pagamentos/webhook/confirmar/42")
                             .contentType(MediaType.APPLICATION_JSON)
                             .content(objectMapper.writeValueAsString(request)))
+                    .andExpect(status().isUnauthorized());
+
+            verifyNoInteractions(pagamentoService);
+        }
+
+        @Test
+        @DisplayName("POST /pagamentos/webhook/confirmar/{id} deve retornar 401 quando assinatura HMAC for inválida")
+        void deveRejeitarWebhookConfirmarComAssinaturaInvalida() throws Exception {
+            ConfirmarPagamentoWebhookRequest request = new ConfirmarPagamentoWebhookRequest(
+                    new BigDecimal("150.50"),
+                    "NSU-123456"
+            );
+            byte[] body = objectMapper.writeValueAsBytes(request);
+            long timestamp = Instant.now().getEpochSecond();
+
+            mockMvc.perform(post("/pagamentos/webhook/confirmar/42")
+                            .header(WebhookHmacFilter.HEADER_TIMESTAMP, String.valueOf(timestamp))
+                            .header(WebhookHmacFilter.HEADER_SIGNATURE, "sha256=" + "a".repeat(64))
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(body))
+                    .andExpect(status().isUnauthorized());
+
+            verifyNoInteractions(pagamentoService);
+        }
+
+        @Test
+        @DisplayName("POST /pagamentos/webhook/confirmar/{id} deve retornar 401 quando body for adulterado após assinatura")
+        void deveRejeitarWebhookConfirmarComBodyAdulterado() throws Exception {
+            byte[] bodyAssinado = objectMapper.writeValueAsBytes(
+                    new ConfirmarPagamentoWebhookRequest(new BigDecimal("150.50"), "NSU-123456"));
+            byte[] bodyAdulterado = objectMapper.writeValueAsBytes(
+                    new ConfirmarPagamentoWebhookRequest(new BigDecimal("0.01"), "NSU-123456"));
+            long timestamp = Instant.now().getEpochSecond();
+            String signature = WebhookHmacFilter.assinar(
+                    WEBHOOK_HMAC_SECRET, timestamp, "/pagamentos/webhook/confirmar/42", bodyAssinado);
+
+            mockMvc.perform(post("/pagamentos/webhook/confirmar/42")
+                            .header(WebhookHmacFilter.HEADER_TIMESTAMP, String.valueOf(timestamp))
+                            .header(WebhookHmacFilter.HEADER_SIGNATURE, signature)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(bodyAdulterado))
+                    .andExpect(status().isUnauthorized());
+
+            verifyNoInteractions(pagamentoService);
+        }
+
+        @Test
+        @DisplayName("POST /pagamentos/webhook/confirmar/{id} deve retornar 401 quando timestamp estiver expirado")
+        void deveRejeitarWebhookConfirmarComTimestampExpirado() throws Exception {
+            byte[] body = objectMapper.writeValueAsBytes(
+                    new ConfirmarPagamentoWebhookRequest(new BigDecimal("150.50"), "NSU-123456"));
+            long timestampExpirado = Instant.now().minusSeconds(600).getEpochSecond();
+            String signature = WebhookHmacFilter.assinar(
+                    WEBHOOK_HMAC_SECRET, timestampExpirado, "/pagamentos/webhook/confirmar/42", body);
+
+            mockMvc.perform(post("/pagamentos/webhook/confirmar/42")
+                            .header(WebhookHmacFilter.HEADER_TIMESTAMP, String.valueOf(timestampExpirado))
+                            .header(WebhookHmacFilter.HEADER_SIGNATURE, signature)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(body))
+                    .andExpect(status().isUnauthorized());
+
+            verifyNoInteractions(pagamentoService);
+        }
+
+        @Test
+        @DisplayName("POST /pagamentos/webhook/confirmar/{id} deve passar com sucesso com assinatura HMAC válida e preservar @RequestBody")
+        void devePermitirWebhookConfirmarComHmacValido() throws Exception {
+            ConfirmarPagamentoWebhookRequest request = new ConfirmarPagamentoWebhookRequest(
+                    new BigDecimal("150.50"),
+                    "NSU-123456"
+            );
+            byte[] body = objectMapper.writeValueAsString(request).getBytes(StandardCharsets.UTF_8);
+            long timestamp = Instant.now().getEpochSecond();
+            String signature = WebhookHmacFilter.assinar(
+                    WEBHOOK_HMAC_SECRET, timestamp, "/pagamentos/webhook/confirmar/42", body);
+
+            mockMvc.perform(post("/pagamentos/webhook/confirmar/42")
+                            .header(WebhookHmacFilter.HEADER_TIMESTAMP, String.valueOf(timestamp))
+                            .header(WebhookHmacFilter.HEADER_SIGNATURE, signature)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(body))
                     .andExpect(status().isOk());
 
             verify(pagamentoService).confirmarPagamentoWebhook(42L, new BigDecimal("150.50"), "NSU-123456");
         }
 
         @Test
-        @DisplayName("POST /pagamentos/webhook/falhar/{id} deve passar com sucesso SEM token de autorização")
-        void devePermitirWebhookFalharSemToken() throws Exception {
+        @DisplayName("POST /pagamentos/webhook/falhar/{id} deve retornar 401 sem header HMAC")
+        void deveRejeitarWebhookFalharSemHeadersHmac() throws Exception {
             mockMvc.perform(post("/pagamentos/webhook/falhar/42"))
+                    .andExpect(status().isUnauthorized());
+
+            verifyNoInteractions(pagamentoService);
+        }
+
+        @Test
+        @DisplayName("POST /pagamentos/webhook/falhar/{id} deve passar com sucesso com assinatura HMAC válida e body vazio")
+        void devePermitirWebhookFalharComHmacValido() throws Exception {
+            long timestamp = Instant.now().getEpochSecond();
+            String signature = WebhookHmacFilter.assinar(
+                    WEBHOOK_HMAC_SECRET, timestamp, "/pagamentos/webhook/falhar/42", new byte[0]);
+
+            mockMvc.perform(post("/pagamentos/webhook/falhar/42")
+                            .header(WebhookHmacFilter.HEADER_TIMESTAMP, String.valueOf(timestamp))
+                            .header(WebhookHmacFilter.HEADER_SIGNATURE, signature))
                     .andExpect(status().isOk());
 
             verify(pagamentoService).falharPagamentoWebhook(42L);
+        }
+
+        @Test
+        @DisplayName("POST /pagamentos/webhook/confirmar/{id} deve retornar 401 quando timestamp futuro exceder janela")
+        void deveRejeitarWebhookConfirmarComTimestampFuturoForaDaJanela() throws Exception {
+            byte[] body = objectMapper.writeValueAsBytes(
+                    new ConfirmarPagamentoWebhookRequest(new BigDecimal("150.50"), "NSU-123456"));
+            long timestampFuturo = Instant.now().plusSeconds(600).getEpochSecond();
+            String signature = WebhookHmacFilter.assinar(
+                    WEBHOOK_HMAC_SECRET, timestampFuturo, "/pagamentos/webhook/confirmar/42", body);
+
+            mockMvc.perform(post("/pagamentos/webhook/confirmar/42")
+                            .header(WebhookHmacFilter.HEADER_TIMESTAMP, String.valueOf(timestampFuturo))
+                            .header(WebhookHmacFilter.HEADER_SIGNATURE, signature)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(body))
+                    .andExpect(status().isUnauthorized());
+
+            verifyNoInteractions(pagamentoService);
+        }
+
+        @Test
+        @DisplayName("POST /pagamentos/webhook/confirmar/{id} deve retornar 401 quando assinatura HMAC for malformada")
+        void deveRejeitarWebhookConfirmarComAssinaturaMalformada() throws Exception {
+            byte[] body = objectMapper.writeValueAsBytes(
+                    new ConfirmarPagamentoWebhookRequest(new BigDecimal("150.50"), "NSU-123456"));
+            long timestamp = Instant.now().getEpochSecond();
+
+            for (String assinaturaMalformada : new String[]{"sha256=abc", "sha256=" + "g".repeat(64)}) {
+                mockMvc.perform(post("/pagamentos/webhook/confirmar/42")
+                                .header(WebhookHmacFilter.HEADER_TIMESTAMP, String.valueOf(timestamp))
+                                .header(WebhookHmacFilter.HEADER_SIGNATURE, assinaturaMalformada)
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .content(body))
+                        .andExpect(status().isUnauthorized());
+            }
+
+            verifyNoInteractions(pagamentoService);
+        }
+
+        @Test
+        @DisplayName("POST /pagamentos/webhook/confirmar/{id} deve retornar 401 quando enviado apenas JWT ROLE_ADMIN sem headers HMAC")
+        void deveRejeitarWebhookConfirmarApenasComJwtAdminSemHmac() throws Exception {
+            String adminToken = createValidToken("admin@petshop.com", List.of("ROLE_ADMIN"));
+            byte[] body = objectMapper.writeValueAsBytes(
+                    new ConfirmarPagamentoWebhookRequest(new BigDecimal("150.50"), "NSU-123456"));
+
+            mockMvc.perform(post("/pagamentos/webhook/confirmar/42")
+                            .header("Authorization", "Bearer " + adminToken)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(body))
+                    .andExpect(status().isUnauthorized());
+
+            verifyNoInteractions(pagamentoService);
+        }
+
+        @Test
+        @DisplayName("POST /pagamentos/webhook/falhar/{id} deve retornar 401 com assinatura inválida ou timestamp expirado")
+        void deveRejeitarWebhookFalharComAssinaturaInvalidaOuTimestampExpirado() throws Exception {
+            long agora = Instant.now().getEpochSecond();
+            mockMvc.perform(post("/pagamentos/webhook/falhar/42")
+                            .header(WebhookHmacFilter.HEADER_TIMESTAMP, String.valueOf(agora))
+                            .header(WebhookHmacFilter.HEADER_SIGNATURE, "sha256=" + "0".repeat(64)))
+                    .andExpect(status().isUnauthorized());
+
+            long expirado = agora - 600;
+            String sigExpirada = WebhookHmacFilter.assinar(
+                    WEBHOOK_HMAC_SECRET, expirado, "/pagamentos/webhook/falhar/42", new byte[0]);
+            mockMvc.perform(post("/pagamentos/webhook/falhar/42")
+                            .header(WebhookHmacFilter.HEADER_TIMESTAMP, String.valueOf(expirado))
+                            .header(WebhookHmacFilter.HEADER_SIGNATURE, sigExpirada))
+                    .andExpect(status().isUnauthorized());
+
+            verifyNoInteractions(pagamentoService);
         }
     }
 
@@ -245,13 +424,46 @@ class PagamentoSecurityFilterTest {
     }
 
     @Nested
-    @DisplayName("4. Acesso Autorizado com Token Válido (200 OK)")
+    @DisplayName("4. Restrição RBAC (403 Forbidden para ROLE_USER) e Acesso Autorizado (200 OK para ROLE_ADMIN)")
     class AcessoAutorizadoTests {
 
         @Test
-        @DisplayName("POST /pagamentos/intencao/{vendaId} deve responder 200 OK quando fornecido JWT válido")
-        void devePermitirCriarIntencaoComTokenValido() throws Exception {
+        @DisplayName("POST /pagamentos/intencao/{vendaId} deve responder 403 Forbidden para ROLE_USER")
+        void deveRejeitarCriarIntencaoParaRoleUser() throws Exception {
             String token = createValidToken("user@petshop.com", List.of("ROLE_USER"));
+            CriarIntencaoPagamentoRequest request = new CriarIntencaoPagamentoRequest(
+                    UUID.randomUUID(),
+                    MetodoPagamento.PIX,
+                    new BigDecimal("100.00")
+            );
+
+            mockMvc.perform(post("/pagamentos/intencao/10")
+                            .header("Authorization", "Bearer " + token)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(objectMapper.writeValueAsString(request)))
+                    .andExpect(status().isForbidden())
+                    .andExpect(jsonPath("$.title").value("Acesso Negado"));
+
+            verifyNoInteractions(pagamentoService);
+        }
+
+        @Test
+        @DisplayName("GET /pagamentos/{id}/status deve responder 403 Forbidden para ROLE_USER")
+        void deveRejeitarConsultarStatusParaRoleUser() throws Exception {
+            String token = createValidToken("user@petshop.com", List.of("ROLE_USER"));
+
+            mockMvc.perform(get("/pagamentos/42/status")
+                            .header("Authorization", "Bearer " + token))
+                    .andExpect(status().isForbidden())
+                    .andExpect(jsonPath("$.title").value("Acesso Negado"));
+
+            verifyNoInteractions(pagamentoService);
+        }
+
+        @Test
+        @DisplayName("POST /pagamentos/intencao/{vendaId} deve responder 200 OK quando fornecido JWT com ROLE_ADMIN")
+        void devePermitirCriarIntencaoComTokenAdmin() throws Exception {
+            String token = createValidToken("admin@petshop.com", List.of("ROLE_ADMIN"));
             UUID uuid = UUID.randomUUID();
             CriarIntencaoPagamentoRequest request = new CriarIntencaoPagamentoRequest(
                     uuid,
@@ -273,9 +485,9 @@ class PagamentoSecurityFilterTest {
         }
 
         @Test
-        @DisplayName("GET /pagamentos/{id}/status deve responder 200 OK quando fornecido JWT válido")
-        void devePermitirConsultarStatusComTokenValido() throws Exception {
-            String token = createValidToken("user@petshop.com", List.of("ROLE_USER"));
+        @DisplayName("GET /pagamentos/{id}/status deve responder 200 OK quando fornecido JWT com ROLE_ADMIN")
+        void devePermitirConsultarStatusComTokenAdmin() throws Exception {
+            String token = createValidToken("admin@petshop.com", List.of("ROLE_ADMIN"));
 
             when(pagamentoService.buscarStatusPagamento(42L)).thenReturn(StatusPagamento.CONFIRMADO);
 
@@ -285,6 +497,42 @@ class PagamentoSecurityFilterTest {
                     .andExpect(jsonPath("$.status").value("CONFIRMADO"));
 
             verify(pagamentoService).buscarStatusPagamento(42L);
+        }
+
+        @Test
+        @DisplayName("POST /pagamentos/intencao/{vendaId} e GET /pagamentos/{id}/status devem responder 403 Forbidden para JWT sem roles")
+        void deveRejeitarEndpointsAdminParaJwtSemRoles() throws Exception {
+            String tokenSemRoles = createToken(
+                    "sem-role@petshop.com",
+                    null,
+                    new Date(),
+                    new Date(System.currentTimeMillis() + Duration.ofHours(1).toMillis()),
+                    KEY_PAIR
+            );
+            String tokenRolesVazio = createValidToken("vazio@petshop.com", List.of());
+
+            CriarIntencaoPagamentoRequest request = new CriarIntencaoPagamentoRequest(
+                    UUID.randomUUID(),
+                    MetodoPagamento.PIX,
+                    new BigDecimal("100.00")
+            );
+            String body = objectMapper.writeValueAsString(request);
+
+            for (String token : new String[]{tokenSemRoles, tokenRolesVazio}) {
+                mockMvc.perform(post("/pagamentos/intencao/10")
+                                .header("Authorization", "Bearer " + token)
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .content(body))
+                        .andExpect(status().isForbidden())
+                        .andExpect(jsonPath("$.title").value("Acesso Negado"));
+
+                mockMvc.perform(get("/pagamentos/42/status")
+                                .header("Authorization", "Bearer " + token))
+                        .andExpect(status().isForbidden())
+                        .andExpect(jsonPath("$.title").value("Acesso Negado"));
+            }
+
+            verifyNoInteractions(pagamentoService);
         }
     }
 }

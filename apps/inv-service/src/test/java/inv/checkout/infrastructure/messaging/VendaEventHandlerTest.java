@@ -8,7 +8,6 @@ package inv.checkout.infrastructure.messaging;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import common.exception.BusinessException;
-import org.springframework.amqp.AmqpRejectAndDontRequeueException;
 import inv.checkout.domain.model.Pagamento;
 import inv.checkout.domain.model.StatusPagamento;
 import inv.checkout.domain.model.StatusVenda;
@@ -29,10 +28,14 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.amqp.AmqpRejectAndDontRequeueException;
+import org.springframework.amqp.core.Message;
+import org.springframework.amqp.core.MessageProperties;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -83,9 +86,9 @@ class VendaEventHandlerTest {
         when(vendaRepository.findByIdWithLock(vendaId)).thenReturn(Optional.of(venda));
         when(pagamentoRepository.findById(pagamentoId)).thenReturn(Optional.of(pagamento));
 
-        String payload = """
+        Message payload = msg("""
                 {"vendaId":10,"pagamentoId":50}
-                """;
+                """);
 
         assertThatThrownBy(() -> handler.handlePagamentoConfirmado(payload))
                 .isInstanceOf(AmqpRejectAndDontRequeueException.class)
@@ -112,9 +115,9 @@ class VendaEventHandlerTest {
         when(vendaRepository.findByIdWithLock(vendaId)).thenReturn(Optional.of(venda));
         when(pagamentoRepository.findById(pagamentoId)).thenReturn(Optional.of(pagamento));
 
-        String payload = """
+        Message payload = msg("""
                 {"vendaId":10,"pagamentoId":50}
-                """;
+                """);
 
         handler.handlePagamentoConfirmado(payload);
 
@@ -138,9 +141,9 @@ class VendaEventHandlerTest {
         when(vendaRepository.findByIdWithLock(vendaId)).thenReturn(Optional.of(venda));
         when(pagamentoRepository.findById(pagamentoId)).thenReturn(Optional.of(pagamento));
 
-        String payload = """
+        Message payload = msg("""
                 {"vendaId":10,"pagamentoId":50}
-                """;
+                """);
 
         handler.handlePagamentoConfirmado(payload);
 
@@ -164,9 +167,9 @@ class VendaEventHandlerTest {
         when(vendaRepository.findByIdWithLock(vendaId)).thenReturn(Optional.of(venda));
         when(pagamentoRepository.findById(pagamentoId)).thenReturn(Optional.of(pagamento));
 
-        String payload = """
+        Message payload = msg("""
                 {"vendaId":10,"pagamentoId":50}
-                """;
+                """);
 
         handler.handlePagamentoConfirmado(payload);
 
@@ -190,9 +193,9 @@ class VendaEventHandlerTest {
         when(vendaRepository.findByIdWithLock(vendaId)).thenReturn(Optional.of(venda));
         when(pagamentoRepository.findById(pagamentoId)).thenReturn(Optional.of(pagamento));
 
-        String payload = """
+        Message payload = msg("""
                 {"vendaId":10,"pagamentoId":50}
-                """;
+                """);
 
         handler.handlePagamentoConfirmado(payload);
 
@@ -217,9 +220,9 @@ class VendaEventHandlerTest {
         when(vendaRepository.findByIdWithLock(vendaId)).thenReturn(Optional.of(venda));
         when(pagamentoRepository.findById(pagamentoId)).thenReturn(Optional.of(pagamento));
 
-        String payload = """
+        Message payload = msg("""
                 {"vendaId":10,"pagamentoId":50}
-                """;
+                """);
 
         // 1ª entrega: pagamento inédito em venda CONCLUIDA -> Condição 2
         handler.handlePagamentoConfirmado(payload);
@@ -253,9 +256,9 @@ class VendaEventHandlerTest {
         when(vendaRepository.findByIdWithLock(vendaId)).thenReturn(Optional.of(venda));
         when(pagamentoRepository.findById(pagamentoId)).thenReturn(Optional.of(pagamento));
 
-        String payload = """
+        Message payload = msg("""
                 {"vendaId":10,"pagamentoId":50}
-                """;
+                """);
 
         // 1ª entrega: pagamento inédito em venda CANCELADA -> Condição 2
         handler.handlePagamentoConfirmado(payload);
@@ -293,9 +296,9 @@ class VendaEventHandlerTest {
         when(vendaRepository.findByIdWithLock(vendaId)).thenReturn(Optional.of(venda));
         when(pagamentoRepository.findById(pagamentoId)).thenReturn(Optional.of(pagamento));
 
-        String payload = """
+        Message payload = msg("""
                 {"vendaId":10,"pagamentoId":50}
-                """;
+                """);
 
         handler.handlePagamentoConfirmado(payload);
 
@@ -340,9 +343,9 @@ class VendaEventHandlerTest {
         when(vendaRepository.findByIdWithLock(vendaId)).thenReturn(Optional.of(venda));
         when(pagamentoRepository.findById(pagamentoId)).thenReturn(Optional.of(pagamento));
 
-        String payload = """
+        Message payload = msg("""
                 {"vendaId":10,"pagamentoId":50}
-                """;
+                """);
 
         handler.handlePagamentoConfirmado(payload);
 
@@ -356,6 +359,91 @@ class VendaEventHandlerTest {
         verify(eventPublisher).publishEvent(new VendaPagaEvent(vendaId, uuidRef, new BigDecimal("40.00")));
         verify(eventPublisher).publishEvent(any(VendaAtualizadaEvent.class));
         assertThat(meterRegistry.counter(VendaEventHandler.METRICA_PAGAMENTO_EXCEDENTE).count()).isZero();
+    }
+
+    @Test
+    @DisplayName("Condição 3 — Dois CARTAO_DEBITO parciais de 60,00 em venda de 100,00: 2º vira excedente=true sem gerar troco nem concluir venda")
+    void condicao3_doisCartoesParciaisExcedendoSaldoDeveMarcarSegundoComoExcedenteSemGerarTroco() {
+        Long vendaId = 10L;
+        UUID uuid1 = UUID.randomUUID();
+        UUID uuid2 = UUID.randomUUID();
+
+        Venda venda = criarVendaAguardandoPagamento(
+                vendaId, 100L, "Ração Super Premium", new BigDecimal("50.00"), new BigDecimal("2.000")); // total = 100.00
+
+        Pagamento pag1 = new Pagamento(venda, MetodoPagamento.CARTAO_DEBITO, new BigDecimal("60.00"), uuid1);
+        ReflectionTestUtils.setField(pag1, "id", 50L);
+        pag1.processar();
+        pag1.confirmar(new BigDecimal("60.00"), "NSU-DEBITO-1");
+
+        Pagamento pag2 = new Pagamento(venda, MetodoPagamento.CARTAO_DEBITO, new BigDecimal("60.00"), uuid2);
+        ReflectionTestUtils.setField(pag2, "id", 51L);
+        pag2.processar();
+        pag2.confirmar(new BigDecimal("60.00"), "NSU-DEBITO-2");
+
+        when(vendaRepository.findByIdWithLock(vendaId)).thenReturn(Optional.of(venda));
+        when(pagamentoRepository.findById(50L)).thenReturn(Optional.of(pag1));
+        when(pagamentoRepository.findById(51L)).thenReturn(Optional.of(pag2));
+
+        handler.handlePagamentoConfirmado(msg("{\"vendaId\":10,\"pagamentoId\":50}"));
+        assertThat(venda.getStatus()).isEqualTo(StatusVenda.AGUARDANDO_PAGAMENTO);
+        assertThat(venda.getValorPago()).isEqualByComparingTo("60.00");
+        assertThat(venda.getValorTroco()).isEqualByComparingTo("0.00");
+
+        handler.handlePagamentoConfirmado(msg("{\"vendaId\":10,\"pagamentoId\":51}"));
+
+        assertThat(pag2.isExcedente()).isTrue();
+        assertThat(venda.getStatus()).isEqualTo(StatusVenda.AGUARDANDO_PAGAMENTO);
+        assertThat(venda.getValorPago()).isEqualByComparingTo("60.00");
+        assertThat(venda.getValorTroco()).isEqualByComparingTo("0.00");
+        verify(pagamentoRepository, times(1)).save(pag2);
+        verify(vendaRepository, times(1)).save(venda);
+        verify(eventPublisher, times(1)).publishEvent(any(VendaPagaEvent.class));
+        verifyNoInteractions(estoqueCommandService);
+        assertThat(meterRegistry.counter(VendaEventHandler.METRICA_PAGAMENTO_EXCEDENTE).count()).isEqualTo(1.0);
+    }
+
+    @Test
+    @DisplayName("Condição 3 — Dois PIX parciais de 60,00 em venda de 100,00: 1º paga 60,00 e 2º vira excedente=true com troco 0,00 sem segundo VendaPagaEvent")
+    void condicao3_doisPixParciaisExcedendoSaldoDeveMarcarSegundoComoExcedenteSemGerarTroco() {
+        Long vendaId = 10L;
+        UUID uuid1 = UUID.randomUUID();
+        UUID uuid2 = UUID.randomUUID();
+
+        Venda venda = criarVendaAguardandoPagamento(
+                vendaId, 100L, "Ração Super Premium", new BigDecimal("50.00"), new BigDecimal("2.000")); // total = 100.00
+
+        Pagamento pag1 = new Pagamento(venda, MetodoPagamento.PIX, new BigDecimal("60.00"), uuid1);
+        ReflectionTestUtils.setField(pag1, "id", 50L);
+        pag1.confirmar(new BigDecimal("60.00"), "NSU-PIX-1");
+
+        Pagamento pag2 = new Pagamento(venda, MetodoPagamento.PIX, new BigDecimal("60.00"), uuid2);
+        ReflectionTestUtils.setField(pag2, "id", 51L);
+        pag2.confirmar(new BigDecimal("60.00"), "NSU-PIX-2");
+
+        when(vendaRepository.findByIdWithLock(vendaId)).thenReturn(Optional.of(venda));
+        when(pagamentoRepository.findById(50L)).thenReturn(Optional.of(pag1));
+        when(pagamentoRepository.findById(51L)).thenReturn(Optional.of(pag2));
+
+        handler.handlePagamentoConfirmado(msg("{\"vendaId\":10,\"pagamentoId\":50}"));
+        assertThat(venda.getStatus()).isEqualTo(StatusVenda.AGUARDANDO_PAGAMENTO);
+        assertThat(venda.getValorPago()).isEqualByComparingTo("60.00");
+        assertThat(venda.getValorTroco()).isEqualByComparingTo("0.00");
+        assertThat(pag1.isContabilizado()).isTrue();
+
+        handler.handlePagamentoConfirmado(msg("{\"vendaId\":10,\"pagamentoId\":51}"));
+
+        assertThat(pag2.isExcedente()).isTrue();
+        assertThat(pag2.isContabilizado()).isFalse();
+        assertThat(venda.getStatus()).isEqualTo(StatusVenda.AGUARDANDO_PAGAMENTO);
+        assertThat(venda.getValorPago()).isEqualByComparingTo("60.00");
+        assertThat(venda.getValorTroco()).isEqualByComparingTo("0.00");
+        verify(pagamentoRepository, times(1)).save(pag2);
+        verify(vendaRepository, times(1)).save(venda);
+        verify(eventPublisher, times(1)).publishEvent(any(VendaPagaEvent.class));
+        verify(eventPublisher).publishEvent(new VendaPagaEvent(vendaId, uuid1, new BigDecimal("60.00")));
+        verifyNoInteractions(estoqueCommandService);
+        assertThat(meterRegistry.counter(VendaEventHandler.METRICA_PAGAMENTO_EXCEDENTE).count()).isEqualTo(1.0);
     }
 
     @Test
@@ -375,9 +463,9 @@ class VendaEventHandlerTest {
         when(vendaRepository.findByIdWithLock(vendaId)).thenReturn(Optional.of(venda));
         when(pagamentoRepository.findById(pagamentoId)).thenReturn(Optional.of(pagamento));
 
-        String payload = """
+        Message payload = msg("""
                 {"vendaId":10,"pagamentoId":50}
-                """;
+                """);
 
         assertThatThrownBy(() -> handler.handlePagamentoConfirmado(payload))
                 .isInstanceOf(AmqpRejectAndDontRequeueException.class)
@@ -405,9 +493,9 @@ class VendaEventHandlerTest {
         when(vendaRepository.findByIdWithLock(vendaId)).thenReturn(Optional.of(venda));
         when(pagamentoRepository.findById(pagamentoId)).thenReturn(Optional.of(pagamento));
 
-        String payload = """
+        Message payload = msg("""
                 {"vendaId":10,"pagamentoId":50}
-                """;
+                """);
 
         assertThatThrownBy(() -> handler.handlePagamentoConfirmado(payload))
                 .isInstanceOf(AmqpRejectAndDontRequeueException.class)
@@ -425,9 +513,9 @@ class VendaEventHandlerTest {
     void deveFalharQuandoVendaNaoEncontrada() {
         when(vendaRepository.findByIdWithLock(999L)).thenReturn(Optional.empty());
 
-        String payload = """
+        Message payload = msg("""
                 {"vendaId":999,"pagamentoId":50}
-                """;
+                """);
 
         assertThatThrownBy(() -> handler.handlePagamentoConfirmado(payload))
                 .isInstanceOf(AmqpRejectAndDontRequeueException.class)
@@ -447,9 +535,9 @@ class VendaEventHandlerTest {
         when(vendaRepository.findByIdWithLock(vendaId)).thenReturn(Optional.of(venda));
         when(pagamentoRepository.findById(50L)).thenReturn(Optional.empty());
 
-        String payload = """
+        Message payload = msg("""
                 {"vendaId":10,"pagamentoId":50}
-                """;
+                """);
 
         assertThatThrownBy(() -> handler.handlePagamentoConfirmado(payload))
                 .isInstanceOf(AmqpRejectAndDontRequeueException.class)
@@ -463,7 +551,7 @@ class VendaEventHandlerTest {
     @Test
     @DisplayName("DLQ — DEVE lançar AmqpRejectAndDontRequeueException quando payload for JSON inválido")
     void deveLancarAmqpRejectAndDontRequeueExceptionQuandoPayloadForJsonInvalido() {
-        String payloadInvalido = "{invalido: json}";
+        Message payloadInvalido = msg("{invalido: json}");
 
         assertThatThrownBy(() -> handler.handlePagamentoConfirmado(payloadInvalido))
                 .isInstanceOf(AmqpRejectAndDontRequeueException.class)
@@ -488,9 +576,9 @@ class VendaEventHandlerTest {
         doThrow(new BusinessException("Inconsistência de estoque"))
                 .when(estoqueCommandService).confirmarBaixa(any());
 
-        String payload = """
+        Message payload = msg("""
                 {"vendaId":10,"pagamentoId":50}
-                """;
+                """);
 
         assertThatThrownBy(() -> handler.handlePagamentoConfirmado(payload))
                 .isInstanceOf(AmqpRejectAndDontRequeueException.class)
@@ -506,9 +594,9 @@ class VendaEventHandlerTest {
     void deveRelancarRuntimeExceptionQuandoFalhaTransitoria() {
         when(vendaRepository.findByIdWithLock(10L)).thenThrow(new IllegalStateException("Conexão com PostgreSQL recusada"));
 
-        String payload = """
+        Message payload = msg("""
                 {"vendaId":10,"pagamentoId":50}
-                """;
+                """);
 
         assertThatThrownBy(() -> handler.handlePagamentoConfirmado(payload))
                 .isExactlyInstanceOf(RuntimeException.class)
@@ -517,6 +605,109 @@ class VendaEventHandlerTest {
                 .hasRootCauseMessage("Conexão com PostgreSQL recusada");
 
         verifyNoInteractions(pagamentoRepository, estoqueCommandService, eventPublisher);
+    }
+
+    @Test
+    @DisplayName("Compatibilidade — DEVE aceitar Message AMQP JSON UTF-8 sem __TypeId__")
+    void deveAceitarMessageJsonUtf8SemTypeId() {
+        Long vendaId = 10L;
+        Long pagamentoId = 50L;
+        Venda venda = criarVendaConcluidaComUmItem(vendaId, 100L, new BigDecimal("1.000"));
+        Pagamento pagamento = new Pagamento(venda, MetodoPagamento.PIX, new BigDecimal("50.00"), UUID.randomUUID());
+        ReflectionTestUtils.setField(pagamento, "id", pagamentoId);
+        pagamento.marcarComoContabilizado();
+
+        when(vendaRepository.findByIdWithLock(vendaId)).thenReturn(Optional.of(venda));
+        when(pagamentoRepository.findById(pagamentoId)).thenReturn(Optional.of(pagamento));
+
+        MessageProperties props = new MessageProperties();
+        props.setContentType(MessageProperties.CONTENT_TYPE_JSON);
+        Message amqpMessage = new Message("{\"vendaId\":10,\"pagamentoId\":50}".getBytes(StandardCharsets.UTF_8), props);
+
+        handler.handlePagamentoConfirmado(amqpMessage);
+
+        verify(vendaRepository).findByIdWithLock(vendaId);
+        verify(pagamentoRepository).findById(pagamentoId);
+    }
+
+    @Test
+    @DisplayName("Segurança — DEVE ignorar header __TypeId__ arbitrário e desserializar apenas como PagamentoConfirmadoEvent")
+    void deveIgnorarTypeIdMaliciosoEDesserializarCorretamente() {
+        Long vendaId = 10L;
+        Long pagamentoId = 50L;
+        Venda venda = criarVendaConcluidaComUmItem(vendaId, 100L, new BigDecimal("1.000"));
+        Pagamento pagamento = new Pagamento(venda, MetodoPagamento.PIX, new BigDecimal("50.00"), UUID.randomUUID());
+        ReflectionTestUtils.setField(pagamento, "id", pagamentoId);
+        pagamento.marcarComoContabilizado();
+
+        when(vendaRepository.findByIdWithLock(vendaId)).thenReturn(Optional.of(venda));
+        when(pagamentoRepository.findById(pagamentoId)).thenReturn(Optional.of(pagamento));
+
+        MessageProperties props = new MessageProperties();
+        props.setContentType(MessageProperties.CONTENT_TYPE_JSON);
+        props.setHeader("__TypeId__", "java.lang.Runtime");
+        Message amqpMessage = new Message("{\"vendaId\":10,\"pagamentoId\":50}".getBytes(StandardCharsets.UTF_8), props);
+
+        handler.handlePagamentoConfirmado(amqpMessage);
+
+        verify(vendaRepository).findByIdWithLock(vendaId);
+        verify(pagamentoRepository).findById(pagamentoId);
+    }
+
+    @Test
+    @DisplayName("DLQ — DEVE lançar AmqpRejectAndDontRequeueException quando mensagem recebida for nula ou tiver campos obrigatórios nulos")
+    void deveRejeitarSemRequeueQuandoMensagemNulaOuIncompleta() {
+        assertThatThrownBy(() -> handler.handlePagamentoConfirmado(null))
+                .isInstanceOf(AmqpRejectAndDontRequeueException.class)
+                .hasCauseInstanceOf(BusinessException.class);
+
+        assertThatThrownBy(() -> handler.handlePagamentoConfirmado(msg("{\"vendaId\":null,\"pagamentoId\":50}")))
+                .isInstanceOf(AmqpRejectAndDontRequeueException.class)
+                .hasCauseInstanceOf(BusinessException.class);
+
+        verifyNoInteractions(vendaRepository, pagamentoRepository, estoqueCommandService, eventPublisher);
+    }
+
+    @Test
+    @DisplayName("Compatibilidade — DEVE aceitar Message com JSON serializado como string textual")
+    void deveAceitarMessageComJsonSerializadoComoString() {
+        Long vendaId = 10L;
+        Long pagamentoId = 50L;
+        Venda venda = criarVendaConcluidaComUmItem(vendaId, 100L, new BigDecimal("1.000"));
+        Pagamento pagamento = new Pagamento(venda, MetodoPagamento.PIX, new BigDecimal("50.00"), UUID.randomUUID());
+        ReflectionTestUtils.setField(pagamento, "id", pagamentoId);
+        pagamento.marcarComoContabilizado();
+
+        when(vendaRepository.findByIdWithLock(vendaId)).thenReturn(Optional.of(venda));
+        when(pagamentoRepository.findById(pagamentoId)).thenReturn(Optional.of(pagamento));
+
+        MessageProperties props = new MessageProperties();
+        props.setContentType(MessageProperties.CONTENT_TYPE_JSON);
+        Message amqpMessage = new Message(
+                "\"{\\\"vendaId\\\":10,\\\"pagamentoId\\\":50}\"".getBytes(StandardCharsets.UTF_8), props);
+
+        handler.handlePagamentoConfirmado(amqpMessage);
+
+        verify(vendaRepository).findByIdWithLock(vendaId);
+        verify(pagamentoRepository).findById(pagamentoId);
+    }
+
+    @Test
+    @DisplayName("DLQ — DEVE lançar AmqpRejectAndDontRequeueException quando Message tiver string JSON inválida")
+    void deveRejeitarSemRequeueQuandoMessageComStringJsonInvalida() {
+        MessageProperties props = new MessageProperties();
+        props.setContentType(MessageProperties.CONTENT_TYPE_JSON);
+        Message amqpMessage = new Message("\"json-invalido\"".getBytes(StandardCharsets.UTF_8), props);
+
+        assertThatThrownBy(() -> handler.handlePagamentoConfirmado(amqpMessage))
+                .isInstanceOf(AmqpRejectAndDontRequeueException.class)
+                .hasCauseInstanceOf(JsonProcessingException.class);
+
+        verifyNoInteractions(vendaRepository, pagamentoRepository, estoqueCommandService, eventPublisher);
+    }
+
+    private static Message msg(String json) {
+        return new Message(json.getBytes(StandardCharsets.UTF_8));
     }
 
     private static Venda criarVendaAguardandoPagamento(
