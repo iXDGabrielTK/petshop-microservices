@@ -81,7 +81,6 @@ import org.springframework.web.cors.UrlBasedCorsConfigurationSource;
 import org.springframework.web.filter.OncePerRequestFilter;
 
 import java.io.IOException;
-import java.net.URI;
 import java.security.KeyPair;
 import java.security.interfaces.RSAPrivateKey;
 import java.security.interfaces.RSAPublicKey;
@@ -427,18 +426,7 @@ public class SecurityConfig {
 
             String targetUrl = savedRequest.getRedirectUrl();
             requestCache.removeRequest(request, response);
-            String redirectUrl = FrontendOrigin.resolvePostLoginRedirect(frontendBaseUrl, targetUrl);
-            if (redirectUrl.startsWith("/") && !redirectUrl.startsWith("//")) {
-                response.sendRedirect(redirectUrl);
-                return;
-            }
-            URI redirectUri = URI.create(redirectUrl);
-            URI frontendUri = URI.create(frontendBaseUrl);
-            if (frontendUri.getHost() != null && frontendUri.getHost().equalsIgnoreCase(redirectUri.getHost())) {
-                response.sendRedirect(redirectUrl);
-                return;
-            }
-            response.sendRedirect(frontendBaseUrl);
+            response.sendRedirect(FrontendOrigin.resolvePostLoginRedirect(frontendBaseUrl, targetUrl));
         };
     }
 
