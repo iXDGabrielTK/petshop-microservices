@@ -9,8 +9,17 @@ public record MailFailureClassification(
         FailureCategory category,
         FailureOrigin origin,
         boolean retryable,
-        Class<? extends Throwable> rootCauseType
+        Class<? extends Throwable> rootCauseType,
+        SmtpFailureDetail smtpDetail
 ) {
+
+    public MailFailureClassification(
+            FailureCategory category,
+            FailureOrigin origin,
+            boolean retryable,
+            Class<? extends Throwable> rootCauseType) {
+        this(category, origin, retryable, rootCauseType, SmtpFailureDetail.NONE);
+    }
 
     public boolean isTerminal() {
         return !retryable;
@@ -32,5 +41,14 @@ public record MailFailureClassification(
         DATABASE,
         APPLICATION_CODE,
         UNKNOWN
+    }
+
+    public enum SmtpFailureDetail {
+        NONE,
+        EXPLICIT_REJECTION_PERMANENT,
+        EXPLICIT_REJECTION_TRANSIENT,
+        AUTHENTICATION_OR_CONFIG_ERROR,
+        CONNECTION_ERROR_BEFORE_TRANSMISSION,
+        AMBIGUOUS_COMMUNICATION_FAILURE
     }
 }

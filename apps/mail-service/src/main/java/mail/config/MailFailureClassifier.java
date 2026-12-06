@@ -7,19 +7,24 @@ package mail.config;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import jakarta.mail.Address;
+import jakarta.mail.AuthenticationFailedException;
 import jakarta.mail.SendFailedException;
 import jakarta.mail.internet.AddressException;
 import mail.config.MailFailureClassification.FailureCategory;
 import mail.config.MailFailureClassification.FailureOrigin;
+import mail.config.MailFailureClassification.SmtpFailureDetail;
 import org.eclipse.angus.mail.smtp.SMTPAddressFailedException;
 import org.eclipse.angus.mail.smtp.SMTPSendFailedException;
 import org.eclipse.angus.mail.smtp.SMTPSenderFailedException;
+import org.eclipse.angus.mail.util.MailConnectException;
+import org.eclipse.angus.mail.util.SocketConnectException;
 import org.springframework.amqp.AmqpRejectAndDontRequeueException;
 import org.springframework.amqp.rabbit.support.ListenerExecutionFailedException;
 import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.dao.RecoverableDataAccessException;
 import org.springframework.dao.TransientDataAccessException;
 import org.springframework.jdbc.CannotGetJdbcConnectionException;
+import org.springframework.mail.MailAuthenticationException;
 import org.springframework.mail.MailException;
 import org.springframework.mail.MailParseException;
 import org.springframework.mail.MailPreparationException;
@@ -34,14 +39,19 @@ import org.springframework.transaction.TransactionSystemException;
 
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.UndeclaredThrowableException;
+import java.net.ConnectException;
+import java.net.NoRouteToHostException;
+import java.net.UnknownHostException;
 import java.sql.SQLException;
 import java.sql.SQLRecoverableException;
 import java.sql.SQLTimeoutException;
 import java.sql.SQLTransientException;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Deque;
 import java.util.IdentityHashMap;
+import java.util.List;
 import java.util.Set;
 
 public class MailFailureClassifier {
@@ -65,7 +75,7 @@ public class MailFailureClassifier {
             }
             MailFailureClassification inner = classifyInternal(aradre.getCause());
             return new MailFailureClassification(
-                    inner.category(), inner.origin(), false, inner.rootCauseType());
+                    inner.category(), inner.origin(), false, inner.rootCauseType(), inner.smtpDetail());
         }
 
         return classifyInternal(throwable);
@@ -175,10 +185,96 @@ public class MailFailureClassifier {
     }
 
     private static MailFailureClassification classifyMailFailure(Throwable mailRoot) {
+        List<Throwable> nodes = collectMailFailureNodes(mailRoot);
+
+        for (Throwable current : nodes) {
+            Integer rc = extractSmtpReturnCode(current);
+            if (rc != null && isPermanentSmtpCode(rc)) {
+                return new MailFailureClassification(
+                        FailureCategory.SMTP_PERMANENT,
+                        FailureOrigin.SMTP_TRANSPORT,
+                        false,
+                        current.getClass(),
+                        SmtpFailureDetail.EXPLICIT_REJECTION_PERMANENT);
+            }
+        }
+
+        for (Throwable current : nodes) {
+            Integer rc = extractSmtpReturnCode(current);
+            if (rc != null && isTransientSmtpCode(rc)) {
+                return new MailFailureClassification(
+                        FailureCategory.SMTP_TRANSIENT,
+                        FailureOrigin.SMTP_TRANSPORT,
+                        true,
+                        current.getClass(),
+                        SmtpFailureDetail.EXPLICIT_REJECTION_TRANSIENT);
+            }
+        }
+
+        for (Throwable current : nodes) {
+            if (current instanceof MailParseException
+                    || current instanceof MailPreparationException
+                    || current instanceof AddressException) {
+                return new MailFailureClassification(
+                        FailureCategory.SMTP_PERMANENT,
+                        FailureOrigin.SMTP_TRANSPORT,
+                        false,
+                        current.getClass(),
+                        SmtpFailureDetail.EXPLICIT_REJECTION_PERMANENT);
+            }
+        }
+
+        for (Throwable current : nodes) {
+            if (current instanceof SendFailedException sfe) {
+                Address[] invalid = sfe.getInvalidAddresses();
+                Address[] validUnsent = sfe.getValidUnsentAddresses();
+                if (invalid != null && invalid.length > 0 && (validUnsent == null || validUnsent.length == 0)) {
+                    return new MailFailureClassification(
+                            FailureCategory.SMTP_PERMANENT,
+                            FailureOrigin.SMTP_TRANSPORT,
+                            false,
+                            sfe.getClass(),
+                            SmtpFailureDetail.EXPLICIT_REJECTION_PERMANENT);
+                }
+            }
+        }
+
+        for (Throwable current : nodes) {
+            if (current instanceof MailAuthenticationException || current instanceof AuthenticationFailedException) {
+                return new MailFailureClassification(
+                        FailureCategory.SMTP_TRANSIENT,
+                        FailureOrigin.SMTP_TRANSPORT,
+                        true,
+                        current.getClass(),
+                        SmtpFailureDetail.AUTHENTICATION_OR_CONFIG_ERROR);
+            }
+        }
+
+        for (Throwable current : nodes) {
+            if (isPreTransmissionConnectionFailure(current)) {
+                return new MailFailureClassification(
+                        FailureCategory.SMTP_TRANSIENT,
+                        FailureOrigin.SMTP_TRANSPORT,
+                        true,
+                        current.getClass(),
+                        SmtpFailureDetail.CONNECTION_ERROR_BEFORE_TRANSMISSION);
+            }
+        }
+
+        Throwable deepest = nodes.isEmpty() ? mailRoot : nodes.get(nodes.size() - 1);
+        return new MailFailureClassification(
+                FailureCategory.SMTP_TRANSIENT,
+                FailureOrigin.SMTP_TRANSPORT,
+                true,
+                deepest.getClass(),
+                SmtpFailureDetail.AMBIGUOUS_COMMUNICATION_FAILURE);
+    }
+
+    private static List<Throwable> collectMailFailureNodes(Throwable mailRoot) {
         Deque<Throwable> queue = new ArrayDeque<>();
         Set<Throwable> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+        List<Throwable> nodes = new ArrayList<>();
         queue.add(mailRoot);
-        Throwable deepest = mailRoot;
         int steps = 0;
 
         while (!queue.isEmpty() && steps < MAX_DEPTH) {
@@ -187,15 +283,7 @@ public class MailFailureClassifier {
                 continue;
             }
             steps++;
-            deepest = current;
-
-            if (isPermanentMailFailure(current)) {
-                return new MailFailureClassification(
-                        FailureCategory.SMTP_PERMANENT,
-                        FailureOrigin.SMTP_TRANSPORT,
-                        false,
-                        current.getClass());
-            }
+            nodes.add(current);
 
             if (current instanceof MailSendException mse) {
                 for (Exception nested : mse.getMessageExceptions()) {
@@ -214,39 +302,36 @@ public class MailFailureClassifier {
                 queue.add(current.getCause());
             }
         }
-
-        return new MailFailureClassification(
-                FailureCategory.SMTP_TRANSIENT,
-                FailureOrigin.SMTP_TRANSPORT,
-                true,
-                deepest.getClass());
+        return nodes;
     }
 
-    private static boolean isPermanentMailFailure(Throwable ex) {
-        if (ex instanceof MailParseException
-                || ex instanceof MailPreparationException
-                || ex instanceof AddressException) {
-            return true;
-        }
+    private static Integer extractSmtpReturnCode(Throwable ex) {
         if (ex instanceof SMTPSendFailedException smtpSend) {
-            return isPermanentSmtpCode(smtpSend.getReturnCode());
+            return smtpSend.getReturnCode();
         }
         if (ex instanceof SMTPAddressFailedException smtpAddr) {
-            return isPermanentSmtpCode(smtpAddr.getReturnCode());
+            return smtpAddr.getReturnCode();
         }
         if (ex instanceof SMTPSenderFailedException smtpSender) {
-            return isPermanentSmtpCode(smtpSender.getReturnCode());
+            return smtpSender.getReturnCode();
         }
-        if (ex instanceof SendFailedException sfe) {
-            Address[] invalid = sfe.getInvalidAddresses();
-            Address[] validUnsent = sfe.getValidUnsentAddresses();
-            return invalid != null && invalid.length > 0 && (validUnsent == null || validUnsent.length == 0);
-        }
-        return false;
+        return null;
+    }
+
+    private static boolean isPreTransmissionConnectionFailure(Throwable ex) {
+        return ex instanceof MailConnectException
+                || ex instanceof SocketConnectException
+                || ex instanceof ConnectException
+                || ex instanceof UnknownHostException
+                || ex instanceof NoRouteToHostException;
     }
 
     private static boolean isPermanentSmtpCode(int returnCode) {
         return returnCode >= 500 && returnCode < 600;
+    }
+
+    private static boolean isTransientSmtpCode(int returnCode) {
+        return returnCode >= 400 && returnCode < 500;
     }
 
     private static Throwable findDatabaseTransientFailure(Throwable root) {

@@ -8,14 +8,18 @@ package mail.config;
 import com.fasterxml.jackson.core.JsonParseException;
 import com.fasterxml.jackson.core.JsonParser;
 import jakarta.mail.Address;
+import jakarta.mail.AuthenticationFailedException;
 import jakarta.mail.SendFailedException;
 import jakarta.mail.internet.AddressException;
 import jakarta.mail.internet.InternetAddress;
 import mail.config.MailFailureClassification.FailureCategory;
 import mail.config.MailFailureClassification.FailureOrigin;
+import mail.config.MailFailureClassification.SmtpFailureDetail;
 import org.eclipse.angus.mail.smtp.SMTPAddressFailedException;
 import org.eclipse.angus.mail.smtp.SMTPSendFailedException;
 import org.eclipse.angus.mail.smtp.SMTPSenderFailedException;
+import org.eclipse.angus.mail.util.MailConnectException;
+import org.eclipse.angus.mail.util.SocketConnectException;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.amqp.AmqpRejectAndDontRequeueException;
@@ -47,6 +51,7 @@ import org.springframework.retry.support.RetryTemplate;
 import org.springframework.transaction.CannotCreateTransactionException;
 import org.springframework.transaction.TransactionSystemException;
 
+import java.io.EOFException;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.UndeclaredThrowableException;
@@ -342,6 +347,69 @@ class MailFailureClassifierTest {
         } finally {
             RetrySynchronizationManager.clear();
         }
+    }
+
+    @Test
+    @DisplayName("deve distinguir detalhe SMTP entre rejeicao explicita, autenticacao, conexao previa e falha ambigua")
+    void deveDistinguirSmtpFailureDetailEntreRejeicoesAutenticacaoConexaoEAmbiguidade() throws Exception {
+        InternetAddress dest = new InternetAddress("cliente@example.test");
+
+        MailFailureClassification perm550 = classifier.classify(new MailSendException(Map.of(
+                new Object(),
+                new SMTPSendFailedException("RCPT TO", 550, "550 User unknown", null, null, null, null))));
+        assertThat(perm550.category()).isEqualTo(FailureCategory.SMTP_PERMANENT);
+        assertThat(perm550.smtpDetail()).isEqualTo(SmtpFailureDetail.EXPLICIT_REJECTION_PERMANENT);
+
+        MailFailureClassification trans451 = classifier.classify(new MailSendException(Map.of(
+                new Object(),
+                new SMTPAddressFailedException(dest, "RCPT TO", 451, "451 Try again"))));
+        assertThat(trans451.category()).isEqualTo(FailureCategory.SMTP_TRANSIENT);
+        assertThat(trans451.smtpDetail()).isEqualTo(SmtpFailureDetail.EXPLICIT_REJECTION_TRANSIENT);
+
+        SendFailedException sendFailedWrapping451 = new SendFailedException(
+                "wrapped",
+                new SMTPAddressFailedException(dest, "RCPT TO", 451, "451 Try again"),
+                new Address[0],
+                new Address[0],
+                new Address[]{dest});
+        MailFailureClassification wrapped451 = classifier.classify(
+                new MailSendException(Map.of(new Object(), sendFailedWrapping451)));
+        assertThat(wrapped451.category()).isEqualTo(FailureCategory.SMTP_TRANSIENT);
+        assertThat(wrapped451.smtpDetail()).isEqualTo(SmtpFailureDetail.EXPLICIT_REJECTION_TRANSIENT);
+
+        MailFailureClassification authSpring = classifier.classify(
+                new MailAuthenticationException("bad credentials"));
+        assertThat(authSpring.category()).isEqualTo(FailureCategory.SMTP_TRANSIENT);
+        assertThat(authSpring.smtpDetail()).isEqualTo(SmtpFailureDetail.AUTHENTICATION_OR_CONFIG_ERROR);
+
+        MailFailureClassification authJakarta = classifier.classify(
+                new MailSendException("auth", new AuthenticationFailedException("535 auth failed")));
+        assertThat(authJakarta.category()).isEqualTo(FailureCategory.SMTP_TRANSIENT);
+        assertThat(authJakarta.smtpDetail()).isEqualTo(SmtpFailureDetail.AUTHENTICATION_OR_CONFIG_ERROR);
+
+        MailFailureClassification mailConnect = classifier.classify(new MailSendException(
+                "connect failed",
+                new MailConnectException(new SocketConnectException(
+                        "connect", new ConnectException("Connection refused"), "127.0.0.1", 1025, 500))));
+        assertThat(mailConnect.category()).isEqualTo(FailureCategory.SMTP_TRANSIENT);
+        assertThat(mailConnect.smtpDetail()).isEqualTo(SmtpFailureDetail.CONNECTION_ERROR_BEFORE_TRANSMISSION);
+
+        MailFailureClassification mailConnectTimeout = classifier.classify(new MailSendException(
+                "connect timed out",
+                new MailConnectException(new SocketConnectException(
+                        "connect", new SocketTimeoutException("connect timed out"), "127.0.0.1", 1025, 500))));
+        assertThat(mailConnectTimeout.category()).isEqualTo(FailureCategory.SMTP_TRANSIENT);
+        assertThat(mailConnectTimeout.smtpDetail()).isEqualTo(SmtpFailureDetail.CONNECTION_ERROR_BEFORE_TRANSMISSION);
+
+        MailFailureClassification readTimeout = classifier.classify(
+                new MailSendException("read timeout", new SocketTimeoutException("Read timed out")));
+        assertThat(readTimeout.category()).isEqualTo(FailureCategory.SMTP_TRANSIENT);
+        assertThat(readTimeout.smtpDetail()).isEqualTo(SmtpFailureDetail.AMBIGUOUS_COMMUNICATION_FAILURE);
+
+        MailFailureClassification eof = classifier.classify(
+                new MailSendException("eof", new EOFException("EOF on socket")));
+        assertThat(eof.category()).isEqualTo(FailureCategory.SMTP_TRANSIENT);
+        assertThat(eof.smtpDetail()).isEqualTo(SmtpFailureDetail.AMBIGUOUS_COMMUNICATION_FAILURE);
     }
 
     private ListenerDelegate criarProxyComSleeperObservavel(
