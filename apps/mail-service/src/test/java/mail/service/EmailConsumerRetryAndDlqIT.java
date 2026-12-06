@@ -89,6 +89,7 @@ class EmailConsumerRetryAndDlqIT {
         registry.add("spring.rabbitmq.username", rabbitmq::getAdminUsername);
         registry.add("spring.rabbitmq.password", rabbitmq::getAdminPassword);
         registry.add("management.health.mail.enabled", () -> "false");
+        registry.add("mail.from", () -> "no-reply@petshop.local");
     }
 
     @MockitoBean

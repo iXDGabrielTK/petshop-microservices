@@ -7,7 +7,7 @@ O `mail-service` passará a limitar retentativas, limitar esperas SMTP e observa
 | Etapa | Entrega planejada | Dependência | Status |
 | --- | --- | --- | --- |
 | [E1 — Retry e DLQ](E1.md) | Três tentativas por entrega para falhas recuperáveis, rejeição terminal com dead-letter e regressão nas duas filas | Topologia atual | Concluída |
-| [E2 — SMTP e configuração](E2.md) | Timeouts de conexão, leitura e escrita, remetente configurável e texto de validade coerente com Auth | E1 para ensaiar falhas reais no fluxo completo | Pendente |
+| [E2 — SMTP e configuração](E2.md) | Timeouts de conexão, leitura e escrita, remetente configurável e texto de validade coerente com Auth | E1 para ensaiar falhas reais no fluxo completo | Concluída |
 | [E3 — Fronteiras transacionais](E3.md) | Porta interna de envio, SMTP fora da transação, inserção idempotente pós-envio e testes de falhas e concorrência | E1 e E2 | Pendente |
 | [E4 — Observabilidade e recuperação](E4.md) | Métricas, regras de alerta no Prometheus e procedimentos distintos por DLQ | E1 a E3 | Pendente |
 

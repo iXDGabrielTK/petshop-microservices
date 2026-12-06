@@ -21,11 +21,13 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.slf4j.LoggerFactory;
 import org.springframework.amqp.AmqpRejectAndDontRequeueException;
+import org.springframework.mail.MailSendException;
 import org.springframework.mail.SimpleMailMessage;
 import org.springframework.mail.javamail.JavaMailSender;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.math.BigDecimal;
+import java.net.SocketTimeoutException;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -140,5 +142,81 @@ class EmailConsumerTest {
                 "✅ Evento evt-low-1 processado e salvo.",
                 "Recebido pedido v1 de reset para: a***@example.test",
                 "✅ Evento evento reset processado e salvo.");
+    }
+
+    @Test
+    void configuraFromNosDoisFluxosEInforma30MinutosPreservandoTokenNaRepeticao() {
+        JavaMailSender sender = mock(JavaMailSender.class);
+        ProcessedEventRepository repo = mock(ProcessedEventRepository.class);
+        EmailConsumer consumer = new EmailConsumer(sender, repo);
+        ReflectionTestUtils.setField(consumer, "mailFrom", "no-reply@petshop.local");
+        ReflectionTestUtils.setField(consumer, "adminEmail", "admin@example.test");
+        ReflectionTestUtils.setField(consumer, "frontendBaseUrl", "https://loja.example");
+
+        PasswordResetMessage resetMsg = new PasswordResetMessage(
+                1, "evt-reset-30m", "cliente@example.test", "tok-secreto-abc", "Carlos");
+        consumer.receivePasswordResetMessage(resetMsg);
+        consumer.receivePasswordResetMessage(resetMsg);
+        consumer.receiveLowStockMessage(new EstoqueBaixoMessage(
+                1, "evt-stock-from", "Areia Higiênica", BigDecimal.ONE, BigDecimal.TEN));
+
+        var emails = ArgumentCaptor.forClass(SimpleMailMessage.class);
+        verify(sender, times(3)).send(emails.capture());
+
+        SimpleMailMessage reset1 = emails.getAllValues().get(0);
+        SimpleMailMessage reset2 = emails.getAllValues().get(1);
+        SimpleMailMessage estoque = emails.getAllValues().get(2);
+
+        assertThat(reset1.getFrom()).isEqualTo("no-reply@petshop.local");
+        assertThat(reset1.getTo()).containsExactly("cliente@example.test");
+        assertThat(reset1.getText())
+                .contains("link válido por 30 minutos a partir da solicitação")
+                .contains("https://loja.example/redefinir-senha?token=tok-secreto-abc")
+                .doesNotContain("1 hora");
+        assertThat(reset2.getText()).isEqualTo(reset1.getText());
+
+        assertThat(estoque.getFrom()).isEqualTo("no-reply@petshop.local");
+        assertThat(estoque.getTo()).containsExactly("admin@example.test");
+    }
+
+    @Test
+    void logDeFalhaNaoVazaSegredosDestinatarioOuLinkERegistraCategoriaAmbigua() {
+        JavaMailSender sender = mock(JavaMailSender.class);
+        ProcessedEventRepository repo = mock(ProcessedEventRepository.class);
+        EmailConsumer consumer = new EmailConsumer(sender, repo);
+        ReflectionTestUtils.setField(consumer, "mailFrom", "no-reply@petshop.local");
+        ReflectionTestUtils.setField(consumer, "frontendBaseUrl", "https://loja.example");
+
+        String destinatario = "segredo-destinatario@example.test";
+        String token = "tok-super-secreto-999";
+        String link = "https://loja.example/redefinir-senha?token=" + token;
+        String credencial = "senha-smtp-secreta";
+
+        doThrow(new MailSendException(
+                "Falha ao enviar para " + destinatario + " link=" + link + " auth=" + credencial,
+                new SocketTimeoutException("Read timed out")))
+                .when(sender).send(any(SimpleMailMessage.class));
+
+        PasswordResetMessage resetMsg = new PasswordResetMessage(1, "evt-ambig-1", destinatario, token, "Maria");
+
+        assertThatThrownBy(() -> consumer.receivePasswordResetMessage(resetMsg))
+                .isInstanceOf(MailSendException.class);
+
+        verify(repo, never()).save(any());
+        assertThat(eventos.list)
+                .anySatisfy(ev -> {
+                    assertThat(ev.getThrowableProxy()).isNull();
+                    assertThat(ev.getFormattedMessage())
+                            .contains("PASSWORD_RESET")
+                            .contains("evt-ambig-1")
+                            .contains("SMTP_TRANSIENT")
+                            .contains("AMBIGUOUS_COMMUNICATION_FAILURE")
+                            .contains("SocketTimeoutException")
+                            .contains("estadoEnvio=INDETERMINADO")
+                            .doesNotContain(destinatario)
+                            .doesNotContain(token)
+                            .doesNotContain(link)
+                            .doesNotContain(credencial);
+                });
     }
 }
