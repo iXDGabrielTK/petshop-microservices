@@ -176,9 +176,13 @@ public class RabbitMQConfig {
         @Override
         public boolean isFatal(@NonNull Throwable t) {
             MailFailureClassification classification = classifier.classify(t);
+            String detailSuffix = classification.smtpDetail() != MailFailureClassification.SmtpFailureDetail.NONE
+                    ? ", detalhe=" + classification.smtpDetail()
+                    : "";
             if (super.isFatal(t) || classification.isTerminal()) {
                 logger.error("Erro Fatal no Listener [categoria="
                         + classification.category()
+                        + detailSuffix
                         + ", origem="
                         + classification.origin()
                         + ", causa="
@@ -189,6 +193,7 @@ public class RabbitMQConfig {
 
             logger.error("Erro Temporário no Listener [categoria="
                     + classification.category()
+                    + detailSuffix
                     + ", origem="
                     + classification.origin()
                     + ", causa="
