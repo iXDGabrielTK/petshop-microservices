@@ -9,14 +9,19 @@ import org.jspecify.annotations.NonNull;
 import org.springframework.amqp.core.*;
 import org.springframework.amqp.rabbit.config.SimpleRabbitListenerContainerFactory;
 import org.springframework.amqp.rabbit.connection.ConnectionFactory;
-import org.springframework.amqp.rabbit.support.ListenerExecutionFailedException;
+import org.springframework.amqp.rabbit.listener.ConditionalRejectingErrorHandler;
+import org.springframework.amqp.rabbit.retry.MessageRecoverer;
+import org.springframework.amqp.rabbit.retry.RejectAndDontRequeueRecoverer;
 import org.springframework.amqp.support.converter.Jackson2JsonMessageConverter;
 import org.springframework.amqp.support.converter.MessageConverter;
+import org.springframework.boot.autoconfigure.amqp.RabbitProperties;
+import org.springframework.boot.autoconfigure.amqp.RabbitRetryTemplateCustomizer;
 import org.springframework.boot.autoconfigure.amqp.SimpleRabbitListenerContainerFactoryConfigurer;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.util.ErrorHandler;
-import org.springframework.amqp.rabbit.listener.ConditionalRejectingErrorHandler;
+
+import java.util.Objects;
 
 @Configuration
 public class RabbitMQConfig {
@@ -110,51 +115,85 @@ public class RabbitMQConfig {
         return new Jackson2JsonMessageConverter();
     }
 
+    @Bean
+    public MailFailureClassifier mailFailureClassifier() {
+        return new MailFailureClassifier();
+    }
+
+    @Bean
+    public MessageRecoverer messageRecoverer() {
+        return new RejectAndDontRequeueRecoverer();
+    }
+
+    @Bean
+    public RabbitRetryTemplateCustomizer mailListenerRetryTemplateCustomizer(
+            RabbitProperties rabbitProperties,
+            MailFailureClassifier failureClassifier) {
+        return (target, retryTemplate) -> {
+            if (target != RabbitRetryTemplateCustomizer.Target.LISTENER) {
+                return;
+            }
+            int configuredMaxAttempts = rabbitProperties.getListener().getSimple().getRetry().getMaxAttempts();
+            int maxAttempts = configuredMaxAttempts > 0 ? configuredMaxAttempts : 3;
+            retryTemplate.setRetryPolicy(new MailListenerRetryPolicy(maxAttempts, failureClassifier));
+        };
+    }
+
     // Configuração do listener com tratamento de erros personalizado
     @Bean
     public SimpleRabbitListenerContainerFactory rabbitListenerContainerFactory(
             ConnectionFactory connectionFactory,
-            SimpleRabbitListenerContainerFactoryConfigurer configurer) {
+            SimpleRabbitListenerContainerFactoryConfigurer configurer,
+            ErrorHandler errorHandler) {
 
         SimpleRabbitListenerContainerFactory factory = new SimpleRabbitListenerContainerFactory();
         configurer.configure(factory, connectionFactory);
 
-        factory.setErrorHandler(errorHandler());
+        factory.setDefaultRequeueRejected(false);
+        factory.setErrorHandler(errorHandler);
 
         return factory;
     }
 
     @Bean
-    public ErrorHandler errorHandler() {
-        return new ConditionalRejectingErrorHandler(new MyFatalExceptionStrategy());
+    public ErrorHandler errorHandler(MailFailureClassifier failureClassifier) {
+        return new ConditionalRejectingErrorHandler(new MyFatalExceptionStrategy(failureClassifier));
     }
 
     // Classe personalizada para definir quais exceções são fatais
     public static class MyFatalExceptionStrategy extends ConditionalRejectingErrorHandler.DefaultExceptionStrategy {
 
+        private final MailFailureClassifier classifier;
+
+        public MyFatalExceptionStrategy() {
+            this(new MailFailureClassifier());
+        }
+
+        public MyFatalExceptionStrategy(MailFailureClassifier classifier) {
+            this.classifier = Objects.requireNonNull(classifier, "classifier nao pode ser nulo");
+        }
+
         @Override
         public boolean isFatal(@NonNull Throwable t) {
-            if (super.isFatal(t)) {
+            MailFailureClassification classification = classifier.classify(t);
+            if (super.isFatal(t) || classification.isTerminal()) {
+                logger.error("Erro Fatal no Listener [categoria="
+                        + classification.category()
+                        + ", origem="
+                        + classification.origin()
+                        + ", causa="
+                        + classification.rootCauseType().getSimpleName()
+                        + "]");
                 return true;
             }
 
-            Throwable causaReal = t.getCause();
-
-            if (t instanceof ListenerExecutionFailedException && causaReal != null) {
-
-                if (causaReal instanceof IllegalArgumentException) {
-                    logger.error("Erro Fatal no Listener (IllegalArgumentException): " + causaReal.getMessage());
-                    return true;
-                }
-
-                if (causaReal instanceof NullPointerException) {
-                    logger.error("Erro Fatal no Listener (NullPointerException): " + causaReal.getMessage());
-                    return true;
-                }
-
-            }
-
-            logger.error("Erro Temporário no Listener: " + t.getMessage());
+            logger.error("Erro Temporário no Listener [categoria="
+                    + classification.category()
+                    + ", origem="
+                    + classification.origin()
+                    + ", causa="
+                    + classification.rootCauseType().getSimpleName()
+                    + "]");
             return false;
         }
     }
